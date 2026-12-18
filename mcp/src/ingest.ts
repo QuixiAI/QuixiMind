@@ -1,15 +1,15 @@
-import { createHash } from "node:crypto";
+import { prepareImage, storeImage, maxImageBytes } from "./images.js";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { extname, join, posix, relative, resolve } from "node:path";
 import { openMindDb } from "./db.js";
-import { embedTexts, loadEmbedConfig, toPgVectorLiteral } from "./embed.js";
+import { documentText, embedTexts, loadEmbedConfig, toPgVectorLiteral } from "./embed.js";
 
 /**
  * Zero-LLM Markdown, Code, and Image folder ingestor for QuixiMind.
  * Works zero-Docker on embedded PGLite by default, or on PostgreSQL when DATABASE_URL is set.
  *
  * Usage:
- *   bun run ingest <path> [--tenant default] [--namespace default] [--embed] [--force]
+ *   bun run ingest <path> [--tenant default] [--namespace default] [--embed|--no-embed] [--force]
  */
 
 const CODE_LANG_BY_EXT: Record<string, string> = {
@@ -24,6 +24,10 @@ const CODE_LANG_BY_EXT: Record<string, string> = {
 };
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  ".bmp": "image/bmp",
+  ".pnm": "image/x-portable-anymap",
+  ".pgm": "image/x-portable-anymap",
+  ".ppm": "image/x-portable-anymap",
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
@@ -67,7 +71,7 @@ interface Frontmatter {
   bodyStartLine: number;
 }
 
-function parseFrontmatter(lines: string[]): Frontmatter {
+export function parseFrontmatter(lines: string[]): Frontmatter {
   const fm: Frontmatter = { aliases: [], tags: [], bodyStartLine: 0 };
   if (lines[0]?.trim() !== "---") return fm;
 
@@ -128,9 +132,15 @@ function parseFrontmatter(lines: string[]): Frontmatter {
 function detectCodeSymbol(line: string, lang: string): { name: string; kind: string } | null {
   if (lang === "typescript" || lang === "javascript") {
     const m = line.match(
-      /^\s*(?:export\s+)?(?:async\s+)?(function|class|interface|type)\s+([A-Za-z_][A-Za-z0-9_]*)/
+      /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(function|class|interface|type|enum)\s+([A-Za-z_][A-Za-z0-9_]*)/
     );
     if (m) return { kind: m[1], name: m[2] };
+    const arrow = line.match(/^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*(?:async\s+)?(?:function\b|(?:\([^)]*\)|\w+)\s*=>)/);
+    if (arrow) return { kind: "function", name: arrow[1] };
+    const method = line.match(/^\s+(?:(?:public|private|protected|static|async|override)\s+)*([A-Za-z_]\w*)\s*\([^)]*\)\s*(?::\s*[^{};]+)?\s*\{/);
+    if (method && !/^(if|while|for|switch|catch|with|function)$/.test(method[1])) {
+      return { kind: "method", name: method[1] };
+    }
   } else if (lang === "python") {
     const m = line.match(/^\s*(?:async\s+)?(def|class)\s+([A-Za-z_][A-Za-z0-9_]*)/);
     if (m) return { kind: m[1] === "def" ? "function" : "class", name: m[2] };
@@ -200,7 +210,7 @@ function chunkCode(raw: string, lang: string): ParsedChunk[] {
   return chunks;
 }
 
-function chunkMarkdown(raw: string, startLineIdx: number): ParsedChunk[] {
+export function chunkMarkdown(raw: string, startLineIdx: number): ParsedChunk[] {
   const lines = raw.split(/\r?\n/);
   const chunks: ParsedChunk[] = [];
   let currentHeading = "";
@@ -243,6 +253,20 @@ function chunkMarkdown(raw: string, startLineIdx: number): ParsedChunk[] {
 
   if (buf.length > 0) flush(lines.length);
   return chunks;
+}
+
+export function parseTextSource(uri: string, input: string) {
+  const ext = extname(uri).toLowerCase();
+  const codeLang = CODE_LANG_BY_EXT[ext];
+  const kind = codeLang ? "code" : ext === ".txt" ? "text" : "markdown";
+  // PostgreSQL text rejects literal NULs, which can occur in source regexes.
+  const content = codeLang ? input.replaceAll("\0", "\\0") : input;
+  const lines = content.split(/\r?\n/);
+  const fm = kind === "markdown" ? parseFrontmatter(lines) : { aliases: [], tags: [], bodyStartLine: 0 };
+  const firstHeading = lines.find((l) => /^#\s+/.test(l))?.replace(/^#\s+/, "").trim();
+  const title = fm.title ?? firstHeading ?? uri;
+  const chunks = codeLang ? chunkCode(content, codeLang) : chunkMarkdown(content, fm.bodyStartLine);
+  return { uri, content, title, kind, chunks, aliases: fm.aliases, tags: fm.tags };
 }
 
 function extractLinks(raw: string, sourceUri: string): string[] {
@@ -293,7 +317,7 @@ function parseArgs(argv: string[]) {
   let tenant = process.env.QUIXIMIND_TENANT_ID ?? "default";
   let owner: string | null = process.env.QUIXIMIND_OWNER_ID?.trim() || null;
   let namespace = "default";
-  let embed = false;
+  let embed = Boolean(loadEmbedConfig().url);
   let force = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -303,23 +327,25 @@ function parseArgs(argv: string[]) {
     else if (a === "--shared") owner = null;
     else if (a === "--namespace" && argv[i + 1]) namespace = argv[++i];
     else if (a === "--embed") embed = true;
+    else if (a === "--no-embed") embed = false;
     else if (a === "--force") force = true;
     else if (!a.startsWith("-") && !target) target = a;
   }
 
   if (!target) {
     console.error(
-      "Usage: bun run ingest <file-or-dir> [--tenant <id>] [--owner <id>|--shared] [--namespace <ns>] [--embed] [--force]"
+      "Usage: bun run ingest <file-or-dir> [--tenant <id>] [--owner <id>|--shared] [--namespace <ns>] [--embed|--no-embed] [--force]"
     );
     process.exit(1);
   }
   return { target: resolve(target), tenant, owner, namespace, embed, force };
 }
 
-async function main() {
+export async function ingest() {
   const { target, tenant, owner, namespace, embed, force } = parseArgs(process.argv.slice(2));
-  const db = await openMindDb();
   const embedCfg = loadEmbedConfig();
+  if (embed && !embedCfg.url) throw new Error("--embed requires QUIXIMIND_EMBEDDING_URL to be enabled");
+  const db = await openMindDb();
 
   const targetInfo = await stat(target);
   const rootDir = targetInfo.isDirectory() ? target : resolve(target, "..");
@@ -328,52 +354,29 @@ async function main() {
   let ingested = 0;
   let unchanged = 0;
   let totalChunks = 0;
+  let backfilled = 0;
   let totalSymbols = 0;
   let totalImages = 0;
+  let imagesEmbedded = 0;
   let totalLinks = 0;
 
   for (const filePath of files) {
     const ext = extname(filePath).toLowerCase();
     const uri = relative(rootDir, filePath).split("\\").join(posix.sep);
 
-    // Multimodal image ingestion (metadata + optional sidecar caption)
     if (ext in IMAGE_MIME_BY_EXT) {
-      const buf = await readFile(filePath);
-      const sha = createHash("sha256").update(buf).digest("hex");
-      let caption = `Image asset: ${uri} (${IMAGE_MIME_BY_EXT[ext]}, ${buf.byteLength} bytes)`;
-      try {
-        const sidecar = await readFile(`${filePath}.txt`, "utf8");
-        if (sidecar.trim()) caption = sidecar.trim();
-      } catch {
-        // no sidecar caption
-      }
-
-      const chunks: ParsedChunk[] = [
-        { content: caption, line_start: 1, line_end: 1, modality: "image", metadata: {} },
-      ];
-
-      const res = await db.withContext(tenant, null, async (tx) => {
-        const [row] = await tx.query<{ result: { unchanged: boolean; chunks_created: number } }>(
-          `SELECT mind.ingest_source_chunks(
-             p_uri := $1, p_content := $2, p_chunks := $3::jsonb,
-             p_title := $4, p_trust := 'verified_doc'::mind.trust_tier,
-             p_namespace := $5, p_force := $6, p_source_kind := 'image',
-             p_mime_type := $7, p_media_metadata := $8::jsonb
-           ) AS result`,
-          [
-            uri,
-            `sha256:${sha}\n${caption}`,
-            JSON.stringify(chunks),
-            uri,
-            namespace,
-            force,
-            IMAGE_MIME_BY_EXT[ext],
-            JSON.stringify({ byte_size: buf.byteLength, sha256: sha }),
-          ]
-        );
-        return row.result;
-      }, owner);
-
+      const visual = embed && ![".gif", ".svg", ".webp"].includes(ext);
+      if (embed && !visual) console.warn(`${uri}: indexing metadata only (unsupported image format)`);
+      if (visual && (await stat(filePath)).size > maxImageBytes) throw new Error(`${uri} exceeds 11 MiB`);
+      const caption = await readFile(`${filePath}.txt`, "utf8").catch(err => {
+        if (err.code !== "ENOENT") throw err;
+        return undefined;
+      });
+      const image = await prepareImage(uri, await readFile(filePath), visual ? embedCfg : null,
+        caption, IMAGE_MIME_BY_EXT[ext]);
+      const res = await db.withContext(tenant, null, tx => storeImage(tx, image, namespace, force), owner);
+      backfilled += res.embeddings_backfilled ?? 0;
+      if (visual && (!res.unchanged || res.embeddings_backfilled)) imagesEmbedded++;
       if (res.unchanged) unchanged++;
       else {
         ingested++;
@@ -383,22 +386,15 @@ async function main() {
       continue;
     }
 
-    const raw = await readFile(filePath, "utf8");
+    const { content: raw, kind: sourceKind, title, chunks, aliases, tags } =
+      parseTextSource(uri, await readFile(filePath, "utf8"));
     if (!raw.trim()) continue;
-
-    const codeLang = CODE_LANG_BY_EXT[ext];
-    const sourceKind = codeLang ? "code" : ext === ".txt" ? "text" : "markdown";
-    const lines = raw.split(/\r?\n/);
-    const fm = sourceKind === "markdown" ? parseFrontmatter(lines) : { aliases: [], tags: [], bodyStartLine: 0 };
-    const firstHeading = lines.find((l) => /^#\s+/.test(l))?.replace(/^#\s+/, "").trim();
-    const title = fm.title ?? firstHeading ?? uri;
-    const chunks = codeLang ? chunkCode(raw, codeLang) : chunkMarkdown(raw, fm.bodyStartLine);
     const links = sourceKind === "markdown" ? extractLinks(raw, uri) : [];
     const symbolsInFile = chunks.filter((c) => c.symbol_name).length;
 
-    if (embed && embedCfg.url && chunks.length > 0) {
+    if (embed && chunks.length > 0) {
       const vecs = await embedTexts(
-        chunks.map((c) => `${title}: ${c.content}`),
+        chunks.map((c) => documentText(title, c.content, embedCfg)),
         "search_document",
         embedCfg
       );
@@ -411,11 +407,11 @@ async function main() {
     }
 
     const res = await db.withContext(tenant, null, async (tx) => {
-      const [row] = await tx.query<{ result: { unchanged: boolean; chunks_created: number } }>(
+      const [row] = await tx.query<{ result: { unchanged: boolean; chunks_created: number; embeddings_backfilled?: number } }>(
         `SELECT mind.ingest_source_chunks(
-           p_uri := $1, p_content := $2, p_chunks := $3::jsonb,
+           p_uri := $1, p_content := $2, p_chunks := $3::text::jsonb,
            p_title := $4, p_trust := 'verified_doc'::mind.trust_tier,
-           p_namespace := $5, p_aliases := $6, p_metadata := $7::jsonb,
+           p_namespace := $5, p_aliases := $6, p_metadata := $7::text::jsonb,
            p_force := $8, p_source_kind := $9
          ) AS result`,
         [
@@ -424,8 +420,8 @@ async function main() {
           JSON.stringify(chunks),
           title,
           namespace,
-          fm.aliases,
-          JSON.stringify({ tags: fm.tags }),
+          aliases,
+          JSON.stringify({ tags }),
           force,
           sourceKind,
         ]
@@ -442,6 +438,7 @@ async function main() {
 
     if (res.unchanged) {
       unchanged++;
+      backfilled += res.embeddings_backfilled ?? 0;
     } else {
       ingested++;
       totalChunks += res.chunks_created;
@@ -462,8 +459,10 @@ async function main() {
         ingested,
         unchanged,
         chunks_created: totalChunks,
+        embeddings_backfilled: backfilled,
         symbols_indexed: totalSymbols,
         images_indexed: totalImages,
+        images_embedded: imagesEmbedded,
         links_upserted: totalLinks,
       },
       null,
@@ -474,7 +473,7 @@ async function main() {
   await db.close();
 }
 
-main().catch((err) => {
+if (import.meta.main) ingest().catch((err) => {
   console.error("ingest failed:", err);
   process.exit(1);
 });

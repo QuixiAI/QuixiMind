@@ -13,6 +13,7 @@ SELECT
 FROM mind.memories
 WHERE status = 'active'
   AND deleted_at IS NULL
+  AND valid_from <= now()
   AND (valid_until IS NULL OR valid_until > now());
 
 CREATE OR REPLACE VIEW mind.open_conflicts
@@ -24,11 +25,10 @@ SELECT
     mb.id AS memory_b_id, mb.content AS content_b, mb.confidence AS confidence_b,
     e.weight, e.created_at
 FROM mind.edges e
-JOIN mind.memories ma ON e.src_type = 'memory' AND ma.id::text = e.src_id
-JOIN mind.memories mb ON e.dst_type = 'memory' AND mb.id::text = e.dst_id
+JOIN mind.active_memories ma ON e.src_type = 'memory' AND ma.id::text = e.src_id
+JOIN mind.active_memories mb ON e.dst_type = 'memory' AND mb.id::text = e.dst_id
 WHERE e.rel_type = 'CONTRADICTS'
-  AND ma.status = 'active' AND ma.deleted_at IS NULL
-  AND mb.status = 'active' AND mb.deleted_at IS NULL;
+  AND e.valid_from <= now() AND (e.valid_until IS NULL OR e.valid_until > now());
 
 CREATE OR REPLACE VIEW mind.health
 WITH (security_invoker = true) AS
@@ -37,7 +37,7 @@ SELECT
     mind.current_owner() AS owner_id,
     COALESCE((SELECT value #>> '{}' FROM mind.config WHERE tenant_id = mind.current_tenant() AND key = 'schema.version'), '0.3.0') AS schema_version,
     (SELECT count(*) FROM mind.sources WHERE deleted_at IS NULL) AS sources,
-    (SELECT count(*) FROM mind.memories WHERE status = 'active' AND deleted_at IS NULL) AS active_memories,
+    (SELECT count(*) FROM mind.active_memories) AS active_memories,
     (SELECT count(*) FROM mind.edges) AS edges,
     (SELECT count(*) FROM mind.belief_events) AS belief_events,
     (SELECT count(*) FROM mind.embedding_queue WHERE status = 'pending') AS pending_embeddings,

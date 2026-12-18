@@ -38,6 +38,12 @@ jobs:
         env:
           PGPASSWORD: quiximind
         run: psql -h 127.0.0.1 -U quiximind -d quiximind -v ON_ERROR_STOP=1 -f tests/smoke_test.sql
+      - uses: oven-sh/setup-bun@v2
+      - name: Test MCP against PostgreSQL
+        working-directory: mcp
+        env:
+          QM_TEST_URL: postgres://quiximind_app:quiximind_app@127.0.0.1:5432/quiximind
+        run: bun install --frozen-lockfile && bun test
 
   mcp-and-pglite:
     runs-on: ubuntu-latest
@@ -46,10 +52,10 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - name: Install & typecheck mcp/
         working-directory: mcp
-        run: bun install && bun run typecheck
+        run: bun install && bun run typecheck && bun test
       - name: Verify zero-Docker embedded PGLite WASM
         working-directory: mcp
-        run: QUIXIMIND_ENGINE=pglite QUIXIMIND_DATA_DIR=memory:// bun run ingest ./src --tenant ci_pglite
+        run: QUIXIMIND_ENGINE=pglite QUIXIMIND_DATA_DIR=memory:// bun run ingest ./src --tenant ci_pglite --no-embed
 
   rust-cli:
     runs-on: ubuntu-latest

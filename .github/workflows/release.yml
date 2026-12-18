@@ -31,20 +31,49 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: Build release binary
-        working-directory: cli
-        run: cargo build --release --target ${{ matrix.target }}
-      - name: Package archive (Unix)
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - uses: msys2/setup-msys2@v2
+        if: runner.os == 'Windows'
+        with:
+          msystem: UCRT64
+          update: true
+          install: make mingw-w64-ucrt-x86_64-gcc
+          path-type: inherit
+      - name: Install locked dependencies
+        working-directory: mcp
+        run: bun install --frozen-lockfile
+      - name: Build native package
+        if: runner.os != 'Windows'
+        run: bun mcp/scripts/package.ts package
+      - name: Build Windows package
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: bun mcp/scripts/package.ts package
+      - name: Package and test Unix installer
         if: matrix.ext == 'tar.gz'
         run: |
           mkdir -p dist
-          tar -czf "dist/qm-${{ matrix.target }}.tar.gz" -C "cli/target/${{ matrix.target }}/release" qm
-      - name: Package archive (Windows)
+          asset=qm-${{ matrix.target }}.tar.gz
+          tar -czf "dist/$asset" -C package qm quiximind
+          (cd dist && shasum -a 256 "$asset" > SHA256SUMS.txt)
+          HOME="$RUNNER_TEMP/qm-home" sh install.sh --archive "dist/$asset"
+          HOME="$RUNNER_TEMP/qm-home" bun mcp/scripts/test-install.ts "$RUNNER_TEMP/qm-home/.local/bin/qm"
+          rm dist/SHA256SUMS.txt
+      - name: Package and test Windows installer
         if: matrix.ext == 'zip'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path "cli/target/${{ matrix.target }}/release/qm.exe" -DestinationPath "dist/qm-${{ matrix.target }}.zip"
+          $asset = "qm-${{ matrix.target }}.zip"
+          Compress-Archive -Path "package/*" -DestinationPath "dist/$asset"
+          $hash = (Get-FileHash "dist/$asset" -Algorithm SHA256).Hash
+          "$hash  $asset" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          ./install.ps1 -Archive "dist/$asset"
+          bun mcp/scripts/test-install.ts "$env:LOCALAPPDATA\Programs\QuixiMind\bin\qm.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Installation test failed" }
+          Remove-Item dist/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: qm-${{ matrix.target }}
@@ -62,7 +91,7 @@ jobs:
       - name: Bundle single-file quiximind-schema.sql & SHA256SUMS
         run: |
           cat sql/*.sql > artifacts/quiximind-schema.sql
-          cd artifacts && sha256sum * > SHA256SUMS.txt
+          cd artifacts && sha256sum qm-* quiximind-schema.sql > SHA256SUMS.txt
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:

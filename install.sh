@@ -1,6 +1,6 @@
 #!/bin/sh
 # QuixiMind Installer (macOS & Linux)
-# Installs the native `qm` Rust CLI per-user (~/.local/bin/qm)
+# Installs the CLI, local runtime and embedding engine per-user (~/.local/bin/qm)
 # with SHA-256 verification. Pass `--docker [--port 5439]` to also start the
 # prebuilt ghcr.io/quixiai/quiximind:latest PostgreSQL + pgvector container.
 set -eu
@@ -13,15 +13,19 @@ INSTALL_DIR="$HOME/.local/bin"
 USE_DOCKER=0
 PORT="5439"
 VERSION="latest"
+FROM_SOURCE=0
+ARCHIVE=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --from-source) FROM_SOURCE=1; shift ;;
+    --archive) ARCHIVE="$2"; shift 2 ;;
     --docker) USE_DOCKER=1; shift ;;
     --port) PORT="$2"; shift 2 ;;
     --system) INSTALL_DIR="/usr/local/bin"; shift ;;
     --version) VERSION="$2"; shift 2 ;;
     -h|--help)
-      echo "Usage: install.sh [--docker] [--port 5439] [--system] [--version latest|v0.3.0]"
+      echo "Usage: install.sh [--from-source | --archive FILE] [--docker] [--port 5439] [--system] [--version latest|v0.3.0]"
       exit 0
       ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
@@ -58,36 +62,79 @@ sha256_file() {
 install_cli() {
   target="$(detect_target)"
   asset="qm-${target}.tar.gz"
-  if [ "$VERSION" = "latest" ]; then
-    base_url="https://github.com/${REPO}/releases/latest/download"
-  else
-    base_url="https://github.com/${REPO}/releases/download/${VERSION}"
-  fi
-
   tmpdir="$(mktemp -d)"
   trap 'rm -rf "$tmpdir"' EXIT
+  package="$tmpdir/package"
+  mkdir -p "$package"
 
-  echo "Downloading ${asset} from ${REPO} (${VERSION})..."
-  if curl -fsSL "${base_url}/${asset}" -o "${tmpdir}/${asset}" \
-     && curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${tmpdir}/SHA256SUMS.txt"; then
-    expected="$(grep " ${asset}\$" "${tmpdir}/SHA256SUMS.txt" | awk '{print $1}')"
-    actual="$(sha256_file "${tmpdir}/${asset}")"
-    if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
-      echo "SHA-256 verification failed for ${asset}" >&2
+  # A local checkout can install its own changes before the next GitHub release.
+  case "$0" in
+    install.sh|*/install.sh)
+      if [ "$VERSION" = latest ] && [ -z "$ARCHIVE" ] && [ -f "$(dirname "$0")/mcp/scripts/package.ts" ]; then
+        FROM_SOURCE=1
+      fi ;;
+  esac
+  if [ "$FROM_SOURCE" -eq 1 ]; then
+    root="$(cd "$(dirname "$0")" && pwd)"
+    # Xcode upgrades can leave a removed SDK in the invoking shell.
+    if [ "$(uname -s)" = Darwin ] && [ -n "${SDKROOT:-}" ] && [ ! -d "$SDKROOT" ]; then unset SDKROOT; fi
+    (cd "$root/mcp" && bun install --frozen-lockfile && bun scripts/package.ts "$package")
+  else
+    if [ -n "$ARCHIVE" ]; then
+      asset="$(basename "$ARCHIVE")"
+      sums="$(dirname "$ARCHIVE")/SHA256SUMS.txt"
+    else
+      if [ "$VERSION" = "latest" ]; then
+        base_url="https://github.com/${REPO}/releases/latest/download"
+      else
+        base_url="https://github.com/${REPO}/releases/download/${VERSION}"
+      fi
+      ARCHIVE="$tmpdir/$asset"
+      sums="$tmpdir/SHA256SUMS.txt"
+      echo "Downloading $asset from $REPO ($VERSION)..."
+      curl -fsSL --retry 3 "$base_url/$asset" -o "$ARCHIVE" || {
+        echo "No package for $target ($VERSION). From a QuixiMind checkout use sh install.sh --from-source." >&2
+        exit 1
+      }
+      curl -fsSL --retry 3 "$base_url/SHA256SUMS.txt" -o "$sums"
+    fi
+    expected="$(awk -v name="$asset" '$2 == name {print $1}' "$sums")"
+    if [ -z "$expected" ] || [ "$expected" != "$(sha256_file "$ARCHIVE")" ]; then
+      echo "SHA-256 verification failed for $asset" >&2
       exit 1
     fi
-    tar -xzf "${tmpdir}/${asset}" -C "$tmpdir"
-    mkdir -p "$INSTALL_DIR"
-    cp "${tmpdir}/qm" "${INSTALL_DIR}/qm"
-    chmod +x "${INSTALL_DIR}/qm"
-    echo "Installed qm to ${INSTALL_DIR}/qm (SHA-256 verified)"
-  elif command -v cargo >/dev/null 2>&1; then
-    echo "Prebuilt release not found; falling back to cargo install from GitHub..."
-    cargo install --git "https://github.com/${REPO}.git" quiximind
-  else
-    echo "Could not download release archive and cargo is not installed." >&2
+    tar -xzf "$ARCHIVE" -C "$package"
+  fi
+
+  if [ ! -x "$package/qm" ] || [ ! -x "$package/quiximind/qm-runtime" ] || [ ! -x "$package/quiximind/embeddinggemma" ]; then
+    echo "Incomplete QuixiMind package. Expected qm, runtime and embedding engine." >&2
     exit 1
   fi
+  # Test the staged files before replacing an existing installation.
+  "$package/qm" setup
+  mkdir -p "$INSTALL_DIR"
+  prefix="$(dirname "$INSTALL_DIR")/lib/quiximind"
+  mkdir -p "$prefix"
+  release="$(mktemp -d "$prefix/release.XXXXXXXX")"
+  cp -R "$package/." "$release/"
+  chmod 755 "$release"
+  ln -s "$release/qm" "$tmpdir/qm-link"
+  previous="$(readlink "$INSTALL_DIR/qm" || true)"
+  QUIXIMIND_EMBEDDING_URL=off "$tmpdir/qm-link" setup >/dev/null
+  mv -f "$tmpdir/qm-link" "$INSTALL_DIR/qm"
+  # Remove only directories installed by this script, never unrelated symlinks.
+  if [ "$(dirname "$(dirname "$previous")")" = "$prefix" ] &&
+     [ "$(basename "$previous")" = "qm" ] &&
+     [ -f "$(dirname "$previous")/.qm-release" ]; then
+    rm -rf "$(dirname "$previous")"
+  fi
+  touch "$release/.qm-release"
+  echo "Installed $INSTALL_DIR/qm"
+  echo "Start MCP with $INSTALL_DIR/qm mcp"
+  case ":$PATH:" in
+    *":$INSTALL_DIR:"*) ;;
+    *) echo "To use qm by name, add $INSTALL_DIR to PATH." ;;
+  esac
 }
 
 start_docker() {
@@ -113,7 +160,7 @@ start_docker() {
   printf "Waiting for PostgreSQL..."
   i=0
   while [ "$i" -lt 30 ]; do
-    if docker exec "$CONTAINER_NAME" pg_isready -U quiximind -d quiximind >/dev/null 2>&1; then
+    if docker exec "$CONTAINER_NAME" pg_isready -h 127.0.0.1 -U quiximind -d quiximind >/dev/null 2>&1; then
       echo " ready!"
       break
     fi
@@ -122,6 +169,11 @@ start_docker() {
     i=$((i + 1))
   done
 
+  if [ "$i" -ge 30 ]; then
+    echo "PostgreSQL failed to become ready" >&2
+    exit 1
+  fi
+  "$INSTALL_DIR/qm" --database-url "postgres://quiximind_app:quiximind_app@127.0.0.1:${PORT}/quiximind" doctor >/dev/null
   echo ""
   echo "QuixiMind is running!"
   echo "  DATABASE_URL=postgres://quiximind_app:quiximind_app@127.0.0.1:${PORT}/quiximind"

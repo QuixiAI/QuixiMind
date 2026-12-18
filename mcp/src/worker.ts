@@ -1,5 +1,5 @@
 import postgres from "postgres";
-import { embedTexts, loadEmbedConfig, toPgVectorLiteral } from "./embed.js";
+import { documentText, embedTexts, loadEmbedConfig, resolveEndpoint, toPgVectorLiteral } from "./embed.js";
 
 /**
  * Standalone cross-tenant embedding worker for QuixiMind.
@@ -27,11 +27,14 @@ interface QueueRow {
   target_kind: string;
   target_id: string;
   content: string;
+  title: string | null;
 }
 
 async function drainOnce(): Promise<number> {
+  // Do not claim jobs while a missing or restarting sidecar is unavailable.
+  await resolveEndpoint(embedCfg);
   const rows = await sql<QueueRow[]>`
-    SELECT tenant_id, queue_id, target_kind, target_id, content
+    SELECT tenant_id, queue_id, target_kind, target_id, content, title
     FROM mind.worker_claim_embeddings(${embedCfg.maxBatchSize})
   `;
   if (rows.length === 0) return 0;
@@ -39,7 +42,7 @@ async function drainOnce(): Promise<number> {
   let vectors: number[][] | null = null;
   try {
     vectors = await embedTexts(
-      rows.map((r) => r.content),
+      rows.map((r) => documentText(r.title, r.content, embedCfg)),
       "search_document",
       embedCfg
     );

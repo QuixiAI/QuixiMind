@@ -91,7 +91,6 @@ CREATE TABLE IF NOT EXISTS mind.source_chunks (
                               to_tsvector('english', COALESCE(symbol_name, '') || ' ' || content)
                           ) STORED,
     embedding             vector(768) CHECK (embedding IS NULL OR vector_norm(embedding) > 0),
-    embedding_multimodal  vector(1024) CHECK (embedding_multimodal IS NULL OR vector_norm(embedding_multimodal) > 0),
     embedding_model       TEXT,
     embedding_status      TEXT NOT NULL DEFAULT 'pending'
                           CHECK (embedding_status IN ('pending', 'in_progress', 'embedded', 'failed', 'skipped')),
@@ -302,3 +301,6 @@ CREATE TABLE IF NOT EXISTS mind.embedding_queue (
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (tenant_id, target_kind, target_id)
 );
+
+-- Store the document title separately so workers can apply model-specific prompts.
+ALTER TABLE mind.embedding_queue ADD COLUMN IF NOT EXISTS title TEXT;

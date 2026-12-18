@@ -7,3 +7,4 @@ tests
 *.md
 install.sh
 install.ps1
+mcp/dist

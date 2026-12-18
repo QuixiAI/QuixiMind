@@ -1,9 +1,10 @@
+import { prepareImage, storeImage, decodeImage, imageQuery } from "./images.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { openMindDb } from "./db.js";
-import { loadEmbedConfig, tryEmbedOne } from "./embed.js";
-import { loadRerankConfig, tryRerank } from "./rerank.js";
+import { documentText, loadServiceEmbeddings, tryEmbedOne } from "./embed.js";
+import { loadRerankConfig, rankResponse } from "./rerank.js";
 
 // First-party thin MCP adapter for QuixiMind.
 // Works zero-Docker on embedded PGLite by default, or on PostgreSQL when DATABASE_URL is set.
@@ -14,8 +15,8 @@ const DEFAULT_TENANT = process.env.QUIXIMIND_TENANT_ID ?? "default";
 const DEFAULT_PRINCIPAL = process.env.QUIXIMIND_PRINCIPAL_ID?.trim() || null;
 const DEFAULT_OWNER = process.env.QUIXIMIND_OWNER_ID?.trim() || null;
 
-const db = await openMindDb();
-const embedCfg = loadEmbedConfig();
+const embedCfg = await loadServiceEmbeddings();
+const db = await openMindDb(embedCfg.model);
 const rerankCfg = loadRerankConfig();
 
 // Always forward DEFAULT_OWNER unless explicitly overridden per tool call
@@ -82,12 +83,41 @@ server.tool(
   }
 );
 
+const imageInput = z.string().min(1).describe("Raw base64 PNG, JPEG, BMP or binary PGM/PPM, up to 11 MiB decoded");
+
+server.tool(
+  "ingest_image",
+  "Index an image with EmbeddingGemma 2. Retain its URI, vector, hash and optional searchable caption.",
+  {
+    uri: z.string().trim().min(1),
+    image_base64: imageInput,
+    caption: z.string().optional(),
+    owner_id: z.string().nullable().optional(),
+    namespace: z.string().default("default"),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ uri, image_base64, caption, owner_id, namespace, tenant_id }) => {
+    const image = await prepareImage(uri, decodeImage(image_base64), embedCfg, caption);
+    return jsonText(await withOwner(tenant_id, owner_id, tx => storeImage(tx, image, namespace)));
+  }
+);
+
+const rankOptions = {
+  context: z.boolean().default(false).describe("Select only evidence suitable for automatic context. May return no results."),
+  local_rerank: z.boolean().default(true).describe("Rescore the candidate pool in SQL using term coverage and vector similarity."),
+};
+
 server.tool(
   "search_sources",
-  "Intent-aware hybrid search over Layer 1 verbatim sources (docs, code, images) with source-prefix boosts, per-source max-pooling, optional cross-encoder reranking, and exact line citations.",
+  "Search sources by text, image, typed links, definitions, callers or dependencies. Use context for automatic retrieval and seen_uris for prior results in the same namespace.",
   {
-    query: z.string().min(1),
+    query: z.string().default(""),
+    image_base64: imageInput.optional(),
     limit: z.number().int().min(1).max(50).default(10),
+    ...rankOptions,
+    seen_uris: z.array(z.string()).max(200).optional(),
+    relation_path: z.array(z.string().regex(/^[+-][a-zA-Z][a-zA-Z0-9_]{0,63}$/)).min(1).max(3).optional()
+      .describe("Use query as a starting name. Follow +RELATION forward or -RELATION backward, e.g. -FOUNDED then +WORKS_AT."),
     language: z.string().optional(),
     source_kind: z.enum(["markdown", "code", "image", "text"]).optional(),
     modality: z.enum(["text", "image"]).optional(),
@@ -96,29 +126,22 @@ server.tool(
     namespace: z.string().default("default"),
     tenant_id: z.string().default(DEFAULT_TENANT),
   },
-  async ({ query, limit, language, source_kind, modality, scope, owner_id, namespace, tenant_id }) => {
-    const vecLiteral = await tryEmbedOne(query, "search_query", embedCfg);
-    const fetchLimit = rerankCfg.url ? Math.min(50, limit * 3) : limit;
-    const opts = { limit: fetchLimit, namespace, language, source_kind, modality, scope };
+  async ({ query, image_base64, limit, owner_id, tenant_id, ...filters }) => {
+    if (!query.trim() && !image_base64) throw new Error("Supply query or image_base64");
+    const vecLiteral = image_base64 ? await imageQuery(image_base64, embedCfg, query)
+      : await tryEmbedOne(query, filters.source_kind === "code" || filters.language ? "code_query" : "search_query", embedCfg);
+    const fetchLimit = !image_base64 && rerankCfg.url ? Math.min(100, limit * 3) : limit;
+    const opts = { ...filters, limit: fetchLimit };
 
     const res = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
       const [row] = await tx.query<{ result: Record<string, unknown> }>(
-        "SELECT mind.search_sources($1, $2::vector, $3::jsonb) AS result",
+        "SELECT mind.search_sources($1, $2::vector, $3::text::jsonb) AS result",
         [query, vecLiteral, JSON.stringify(opts)]
       );
       return row.result;
     }, owner_id ?? DEFAULT_OWNER);
 
-    const rawItems = (res.results as Array<Record<string, unknown>>) ?? [];
-    const reranked = await tryRerank(query, rawItems, (r) => String(r.snippet ?? ""), limit, rerankCfg);
-    return jsonText({
-      ...res,
-      engine: db.kind,
-      reranked: reranked.reranked,
-      rerank_model: reranked.model,
-      count: reranked.items.length,
-      results: reranked.items,
-    });
+    return jsonText({ ...await rankResponse(res, query, limit, image_base64 ? { ...rerankCfg, url: null } : rerankCfg), engine: db.kind });
   }
 );
 
@@ -175,7 +198,7 @@ server.tool(
   }) => {
     const sourceRefs = source_ref ? [{ ref: source_ref, trust: 0.9 }] : [];
     const vecLiteral = await tryEmbedOne(
-      title ? `${title}: ${content}` : content,
+      documentText(title, content, embedCfg),
       "search_document",
       embedCfg
     );
@@ -185,7 +208,7 @@ server.tool(
         `SELECT mind.remember(
            p_content := $1, p_type := $2::mind.memory_type, p_title := $3,
            p_confidence := $4, p_importance := $5, p_trust := $6::mind.trust_tier,
-           p_source_refs := $7::jsonb, p_aliases := $8, p_namespace := $9,
+           p_source_refs := $7::text::jsonb, p_aliases := $8, p_namespace := $9,
            p_embedding := $10::vector, p_actor := 'quiximind-mcp'
          ) AS result`,
         [
@@ -213,6 +236,7 @@ server.tool(
   {
     query: z.string().min(1),
     limit: z.number().int().min(1).max(50).default(10),
+    ...rankOptions,
     types: z.array(memoryTypeEnum).optional(),
     include_superseded: z.boolean().default(false),
     scope: z.enum(["all", "private", "shared"]).default("all"),
@@ -220,30 +244,20 @@ server.tool(
     namespace: z.string().default("default"),
     tenant_id: z.string().default(DEFAULT_TENANT),
   },
-  async ({ query, limit, types, include_superseded, scope, owner_id, namespace, tenant_id }) => {
+  async ({ query, limit, owner_id, tenant_id, ...filters }) => {
     const vecLiteral = await tryEmbedOne(query, "search_query", embedCfg);
-    const fetchLimit = rerankCfg.url ? Math.min(50, limit * 3) : limit;
-    const opts: Record<string, unknown> = { limit: fetchLimit, namespace, include_superseded, scope };
-    if (types && types.length > 0) opts.types = types;
+    const fetchLimit = rerankCfg.url ? Math.min(100, limit * 3) : limit;
+    const opts = { ...filters, types: filters.types?.length ? filters.types : undefined, limit: fetchLimit };
 
     const res = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
       const [row] = await tx.query<{ result: Record<string, unknown> }>(
-        "SELECT mind.recall($1, $2::vector, $3::jsonb) AS result",
+        "SELECT mind.recall($1, $2::vector, $3::text::jsonb) AS result",
         [query, vecLiteral, JSON.stringify(opts)]
       );
       return row.result;
     }, owner_id ?? DEFAULT_OWNER);
 
-    const rawItems = (res.results as Array<Record<string, unknown>>) ?? [];
-    const reranked = await tryRerank(query, rawItems, (r) => String(r.content ?? ""), limit, rerankCfg);
-    return jsonText({
-      ...res,
-      engine: db.kind,
-      reranked: reranked.reranked,
-      rerank_model: reranked.model,
-      count: reranked.items.length,
-      results: reranked.items,
-    });
+    return jsonText({ ...await rankResponse(res, query, limit, rerankCfg), engine: db.kind });
   }
 );
 
@@ -263,7 +277,7 @@ server.tool(
     const source = { ref: source_ref, trust, ...(note ? { note } : {}) };
     const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
       const [row] = await tx.query<{ result: unknown }>(
-        "SELECT mind.add_evidence($1::uuid, $2, $3::jsonb, $4::uuid, 'quiximind-mcp') AS result",
+        "SELECT mind.add_evidence($1::uuid, $2, $3::text::jsonb, $4::uuid, 'quiximind-mcp') AS result",
         [memory_id, stance, JSON.stringify(source), related_memory_id ?? null]
       );
       return row.result;
@@ -381,7 +395,7 @@ server.tool(
 
 server.tool(
   "as_of",
-  "Return a bitemporal point-in-time snapshot of memories valid at an ISO-8601 timestamp.",
+  "Return memories valid and recorded at an ISO-8601 timestamp, with confidence as of that time.",
   {
     at: z.string().min(1),
     limit: z.number().int().min(1).max(200).default(50),
@@ -391,7 +405,8 @@ server.tool(
   async ({ at, limit, namespace, tenant_id }) => {
     const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
       const [row] = await tx.query<{ result: unknown }>(
-        "SELECT mind.as_of($1::timestamptz, $2, $3) AS result",
+        // Bind as text to preserve PostgreSQL microseconds through postgres.js.
+        "SELECT mind.as_of($1::text::timestamptz, $2, $3) AS result",
         [at, namespace, limit]
       );
       return row.result;
@@ -629,7 +644,7 @@ server.tool(
   },
   async ({ chunk_ids, summary_content, type, title, confidence, namespace, tenant_id }) => {
     const vecLiteral = await tryEmbedOne(
-      title ? `${title}: ${summary_content}` : summary_content,
+      documentText(title, summary_content, embedCfg),
       "search_document",
       embedCfg
     );

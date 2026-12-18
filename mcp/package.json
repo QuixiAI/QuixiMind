@@ -5,9 +5,11 @@
   "type": "module",
   "description": "First-party thin MCP server, zero-Docker PGLite runtime, HTTP OAuth gateway, and embeddinggemma.c worker for QuixiMind",
   "scripts": {
+    "setup": "bun run src/setup.ts",
     "start": "bun run src/index.ts",
     "start:http": "bun run src/http.ts",
     "ingest": "bun run src/ingest.ts",
+    "search": "bun run src/search.ts",
     "worker": "bun run src/worker.ts",
     "typecheck": "bunx tsc --noEmit"
   },

@@ -43,7 +43,10 @@ export async function tryRerank<T extends Record<string, unknown>>(
   topK: number,
   cfg: RerankConfig = loadRerankConfig()
 ): Promise<{ items: T[]; reranked: boolean; model?: string }> {
-  if (!cfg.url || items.length <= 1) {
+  // A text-only reranker cannot see pixels, graph edges or symbol resolution.
+  const first = String(items[0]?.evidence_kind);
+  if (!cfg.url || items.length <= 1 || first === "graph_relation" || first.startsWith("code_") ||
+      items.some(item => item.modality === "image")) {
     return { items: items.slice(0, topK), reranked: false };
   }
 
@@ -92,4 +95,23 @@ export async function tryRerank<T extends Record<string, unknown>>(
   } catch {
     return { items: items.slice(0, topK), reranked: false };
   }
+}
+
+/** Use the same ranking metadata on the HTTP and MCP transports. */
+export async function rankResponse(
+  result: Record<string, unknown>,
+  query: string,
+  limit: number,
+  cfg: RerankConfig
+) {
+  const rows = (result.results ?? []) as Array<Record<string, unknown>>;
+  const local = result.local_rerank === true && rows.length > 0;
+  const ranked = await tryRerank(query, rows, row => String(row.snippet ?? row.content ?? ""), limit, cfg);
+  return {
+    ...result,
+    count: ranked.items.length,
+    results: ranked.items,
+    reranked: ranked.reranked || local,
+    rerank_model: ranked.model ?? (local ? "local-sql" : undefined),
+  };
 }

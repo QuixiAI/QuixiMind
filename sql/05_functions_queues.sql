@@ -2,12 +2,14 @@
 -- QuixiMind — 05: Async Worker Queue Functions (SKIP LOCKED, Zero Broker)
 -- ============================================================================
 
+DROP FUNCTION IF EXISTS mind.claim_embedding_batch(INT);
 CREATE OR REPLACE FUNCTION mind.claim_embedding_batch(p_limit INT DEFAULT 32)
 RETURNS TABLE (
     queue_id    BIGINT,
     target_kind TEXT,
     target_id   UUID,
-    content     TEXT
+    content     TEXT,
+    title       TEXT
 ) LANGUAGE plpgsql AS $$
 BEGIN
     RETURN QUERY
@@ -23,7 +25,7 @@ BEGIN
     SET status = 'in_progress', attempts = q.attempts + 1, claimed_at = now()
     FROM claimed c
     WHERE q.id = c.id
-    RETURNING q.id, q.target_kind, q.target_id, q.content;
+    RETURNING q.id, q.target_kind, q.target_id, q.content, q.title;
 END;
 $$;
 
@@ -35,7 +37,7 @@ DECLARE
     v_count INT := 0;
 BEGIN
     FOR v_item IN SELECT jsonb_array_elements(p_items) LOOP
-        v_vec := (v_item->>'embedding')::vector;
+        v_vec := mind._parse_embedding(v_item->>'embedding');
 
         IF v_item->>'target_kind' = 'memory' THEN
             UPDATE mind.memories
@@ -111,13 +113,15 @@ $$;
 -- Cross-Tenant Background Worker ABI (granted ONLY to `quiximind_worker`)
 -- ============================================================================
 
+DROP FUNCTION IF EXISTS mind.worker_claim_embeddings(INT);
 CREATE OR REPLACE FUNCTION mind.worker_claim_embeddings(p_limit INT DEFAULT 32)
 RETURNS TABLE (
     tenant_id   TEXT,
     queue_id    BIGINT,
     target_kind TEXT,
     target_id   UUID,
-    content     TEXT
+    content     TEXT,
+    title       TEXT
 ) LANGUAGE plpgsql SECURITY DEFINER SET search_path = mind, pg_catalog, public AS $$
 BEGIN
     RETURN QUERY
@@ -133,7 +137,7 @@ BEGIN
     SET status = 'in_progress', attempts = q.attempts + 1, claimed_at = now()
     FROM claimed c
     WHERE q.id = c.id
-    RETURNING q.tenant_id, q.id, q.target_kind, q.target_id, q.content;
+    RETURNING q.tenant_id, q.id, q.target_kind, q.target_id, q.content, q.title;
 END;
 $$;
 
@@ -150,7 +154,7 @@ BEGIN
         IF v_tenant IS NULL THEN
             RAISE EXCEPTION 'worker_store_embeddings item missing tenant_id';
         END IF;
-        v_vec := (v_item->>'embedding')::vector;
+        v_vec := mind._parse_embedding(v_item->>'embedding');
 
         IF v_item->>'target_kind' = 'memory' THEN
             UPDATE mind.memories

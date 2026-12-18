@@ -85,11 +85,12 @@ BEGIN
     INSERT INTO mind.source_chunks (
         source_id, chunk_index, content, content_hash,
         line_start, line_end, modality,
-        embedding, embedding_status, embedded_at, metadata
+        embedding, embedding_model, embedding_status, embedded_at, metadata
     ) VALUES (
         v_source_id, v_next_idx, btrim(p_content), v_content_hash,
         v_next_idx + 1, v_next_idx + 1, 'text',
-        p_embedding, v_embed_stat, CASE WHEN p_embedding IS NOT NULL THEN now() ELSE NULL END, v_meta
+        p_embedding, CASE WHEN p_embedding IS NOT NULL THEN NULLIF(current_setting('mind.embedding_model', true), '') END,
+        v_embed_stat, CASE WHEN p_embedding IS NOT NULL THEN now() ELSE NULL END, v_meta
     ) RETURNING id INTO v_chunk_id;
 
     IF p_embedding IS NULL THEN
@@ -263,7 +264,7 @@ CREATE OR REPLACE FUNCTION mind.find_recurring_turns(
             sc.id,
             s.uri,
             sc.content,
-            sc.embedding,
+            sc.embedding, sc.embedding_model,
             sc.metadata->>'session_id' AS session_id,
             sc.created_at
         FROM mind.source_chunks sc
@@ -281,15 +282,12 @@ CREATE OR REPLACE FUNCTION mind.find_recurring_turns(
             b.id AS match_id,
             CASE
                 WHEN a.embedding IS NOT NULL AND b.embedding IS NOT NULL
+                 AND a.embedding_model IS NOT DISTINCT FROM b.embedding_model
                 THEN 1.0 - (a.embedding <=> b.embedding)
                 ELSE similarity(a.content, b.content)
             END AS sim
         FROM unpromoted a
         JOIN unpromoted b ON b.id <> a.id
-        WHERE (
-            (a.embedding IS NOT NULL AND b.embedding IS NOT NULL AND (1.0 - (a.embedding <=> b.embedding)) >= p_min_similarity)
-            OR ((a.embedding IS NULL OR b.embedding IS NULL) AND similarity(a.content, b.content) >= p_min_similarity)
-        )
     ),
     grouped AS (
         SELECT
@@ -299,6 +297,7 @@ CREATE OR REPLACE FUNCTION mind.find_recurring_turns(
             round(avg(sim)::numeric, 4) AS avg_similarity,
             array_agg(match_id ORDER BY sim DESC) AS related_chunk_ids
         FROM pairs
+        WHERE sim >= p_min_similarity
         GROUP BY anchor_id, anchor_content
         HAVING count(*) + 1 >= GREATEST(2, COALESCE(p_min_occurrences, 2))
         ORDER BY count(*) DESC, avg(sim) DESC

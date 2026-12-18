@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { runtimeDir } from "./assets.js";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { PGlite } from "@electric-sql/pglite";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { vector } from "@electric-sql/pglite/vector";
@@ -33,7 +34,7 @@ export interface MindDb {
   close(): Promise<void>;
 }
 
-const SQL_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../../sql");
+const SQL_DIR = runtimeDir ? join(runtimeDir, "sql") : resolve(dirname(fileURLToPath(import.meta.url)), "../../sql");
 
 async function initPgliteSchema(pg: PGlite): Promise<void> {
   const files = (await readdir(SQL_DIR))
@@ -71,7 +72,7 @@ async function initPgliteSchema(pg: PGlite): Promise<void> {
   );
 }
 
-export async function openMindDb(): Promise<MindDb> {
+export async function openMindDb(embeddingModel = ""): Promise<MindDb> {
   const databaseUrl = process.env.DATABASE_URL?.trim();
   const forcePglite = process.env.QUIXIMIND_ENGINE?.toLowerCase() === "pglite";
 
@@ -91,10 +92,10 @@ export async function openMindDb(): Promise<MindDb> {
         const resolvedOwner =
           ownerId === undefined ? process.env.QUIXIMIND_OWNER_ID?.trim() || null : ownerId;
         return (await sql.begin(async (tx) => {
-          await tx.unsafe("SELECT mind.set_context($1, $2::uuid, true, $3)", [
+          await tx.unsafe("SELECT mind.set_context($1, $2::uuid, true, $3), set_config('mind.embedding_model', $4, true)", [
             tenantId,
             principalId,
-            resolvedOwner,
+            resolvedOwner, embeddingModel,
           ] as never[]);
           const runner: QueryRunner = {
             query: async <R = Record<string, unknown>>(q: string, p: unknown[] = []) =>
@@ -119,7 +120,14 @@ export async function openMindDb(): Promise<MindDb> {
 
   const pg = await PGlite.create({
     dataDir: dataDir === "memory://" ? undefined : dataDir,
-    extensions: { vector, pg_trgm },
+    ...(runtimeDir ? {
+      wasmModule: await WebAssembly.compile(await Bun.file(join(runtimeDir, "pglite.wasm")).arrayBuffer()),
+      fsBundle: Bun.file(join(runtimeDir, "pglite.data")),
+      extensions: {
+        vector: pathToFileURL(join(runtimeDir, "vector.tar.gz")),
+        pg_trgm: pathToFileURL(join(runtimeDir, "pg_trgm.tar.gz")),
+      },
+    } : { extensions: { vector, pg_trgm } }),
   });
   await initPgliteSchema(pg);
 
@@ -138,10 +146,10 @@ export async function openMindDb(): Promise<MindDb> {
       const resolvedOwner =
         ownerId === undefined ? process.env.QUIXIMIND_OWNER_ID?.trim() || null : ownerId;
       return pg.transaction(async (tx) => {
-        await tx.query("SELECT mind.set_context($1, $2::uuid, true, $3)", [
+        await tx.query("SELECT mind.set_context($1, $2::uuid, true, $3), set_config('mind.embedding_model', $4, true)", [
           tenantId,
           principalId,
-          resolvedOwner,
+          resolvedOwner, embeddingModel,
         ]);
         const runner: QueryRunner = {
           query: async <R = Record<string, unknown>>(q: string, p: unknown[] = []) => {

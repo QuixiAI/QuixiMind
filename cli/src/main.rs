@@ -68,15 +68,11 @@ const EMBEDDED_SQL: &[(&str, &str)] = &[
 #[command(
     name = "qm",
     version,
-    about = "Native Rust CLI (qm) for QuixiMind's pure PostgreSQL cognitive ABI"
+    about = "QuixiMind local memory, search and PostgreSQL tools"
 )]
 struct Cli {
-    #[arg(
-        long,
-        env = "DATABASE_URL",
-        default_value = "postgres://quiximind_app:quiximind_app@127.0.0.1:5439/quiximind"
-    )]
-    database_url: String,
+    #[arg(long, env = "DATABASE_URL")]
+    database_url: Option<String>,
 
     #[arg(long, env = "QUIXIMIND_TENANT_ID", default_value = "default")]
     tenant: String,
@@ -94,6 +90,27 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Download and test local embeddings and the embedded database
+    Setup,
+    /// Start the MCP server on standard input/output
+    Mcp,
+    /// Start the authenticated HTTP server
+    Http,
+    /// Run the PostgreSQL embedding worker
+    Worker {
+        #[arg(long)]
+        once: bool,
+    },
+    /// Index a file or folder with embeddings by default
+    Ingest {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Search by text or --image FILE, optionally with --modality image|text
+    Search {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Store a typed cognitive memory (Layer 2)
     Remember {
         content: String,
@@ -110,6 +127,12 @@ enum Commands {
     },
     /// Intent-aware hybrid recall over Layer 2 memories
     Recall {
+        /// Return only evidence suitable for automatic context
+        #[arg(long)]
+        context: bool,
+        /// Use the original fusion order without local rescoring
+        #[arg(long)]
+        no_local_rerank: bool,
         query: String,
         #[arg(long, default_value_t = 10)]
         limit: i32,
@@ -120,6 +143,18 @@ enum Commands {
     },
     /// Search Layer 1 verbatim sources (docs, code, images, conversations)
     SearchSources {
+        /// Return only evidence suitable for automatic context
+        #[arg(long)]
+        context: bool,
+        /// Use the original fusion order without local rescoring
+        #[arg(long)]
+        no_local_rerank: bool,
+        /// Follow a directed relationship from the query name (repeat up to three times)
+        #[arg(long, allow_hyphen_values = true)]
+        step: Vec<String>,
+        /// Suppress an already supplied URI in context mode
+        #[arg(long)]
+        seen_uri: Vec<String>,
         query: String,
         #[arg(long, default_value_t = 10)]
         limit: i32,
@@ -316,7 +351,52 @@ enum Commands {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
-    let client = connect_pg(&cli.database_url).await?;
+    // The bundled runtime owns the sidecar. These commands use PGlite unless
+    // the caller explicitly chose PostgreSQL.
+    let runtime = match &cli.command {
+        Commands::Setup => Some(("setup", vec![])),
+        Commands::Mcp => Some(("mcp", vec![])),
+        Commands::Http => Some(("http", vec![])),
+        Commands::Worker { once } => {
+            Some(("worker", if *once { vec!["--once".into()] } else { vec![] }))
+        }
+        Commands::Ingest { args } => Some(("ingest", args.clone())),
+        Commands::Search { args } => Some(("search", args.clone())),
+        _ => None,
+    };
+    if let Some((name, args)) = runtime {
+        let dir = std::env::current_exe()?.canonicalize()?.parent().unwrap().join("quiximind");
+        let exe = dir.join(format!("qm-runtime{}", std::env::consts::EXE_SUFFIX));
+        if !exe.is_file() {
+            return Err("Missing QuixiMind runtime. Install the full package with install.sh or install.ps1.".into());
+        }
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg(name)
+            .args(args)
+            .env("QUIXIMIND_TENANT_ID", &cli.tenant);
+        if let Some(url) = &cli.database_url {
+            cmd.env("DATABASE_URL", url);
+        }
+        if let Some(owner) = &cli.owner {
+            cmd.env("QUIXIMIND_OWNER_ID", owner);
+        }
+        if let Some(principal) = &cli.principal {
+            cmd.env("QUIXIMIND_PRINCIPAL_ID", principal.to_string());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            return Err(cmd.exec().into());
+        }
+        #[cfg(not(unix))]
+        std::process::exit(cmd.status()?.code().unwrap_or(1));
+    }
+    let client = connect_pg(
+        cli.database_url
+            .as_deref()
+            .unwrap_or("postgres://quiximind_app:quiximind_app@127.0.0.1:5439/quiximind"),
+    )
+    .await?;
 
     // Handle init-db before binding mind.set_context (schema may not exist yet)
     if let Commands::InitDb { skip_rls_roles } = cli.command {
@@ -372,18 +452,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             row.get(0)
         }
         Commands::Recall {
+            context,
+            no_local_rerank,
             query,
             limit,
             scope,
             namespace,
         } => {
-            let opts = json!({ "limit": limit, "namespace": namespace, "scope": scope });
+            let opts = json!({ "limit": limit, "namespace": namespace, "scope": scope,
+                "context": context, "local_rerank": !no_local_rerank });
             let row = client
                 .query_one("SELECT mind.recall($1, NULL, $2)", &[&query, &opts])
                 .await?;
             row.get(0)
         }
         Commands::SearchSources {
+            context,
+            no_local_rerank,
+            step,
+            seen_uri,
             query,
             limit,
             language,
@@ -391,13 +478,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             scope,
             namespace,
         } => {
-            let opts = json!({
+            let mut opts = json!({
                 "limit": limit,
+                "context": context,
+                "local_rerank": !no_local_rerank,
+                "seen_uris": seen_uri,
                 "namespace": namespace,
                 "language": language,
                 "source_kind": source_kind,
                 "scope": scope,
             });
+            if !step.is_empty() {
+                opts["relation_path"] = json!(step);
+            }
             let row = client
                 .query_one("SELECT mind.search_sources($1, NULL, $2)", &[&query, &opts])
                 .await?;
@@ -617,7 +710,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await?;
             row.get(0)
         }
-        Commands::InitDb { .. } => unreachable!(),
+        Commands::InitDb { .. }
+        | Commands::Setup
+        | Commands::Mcp
+        | Commands::Http
+        | Commands::Worker { .. }
+        | Commands::Ingest { .. }
+        | Commands::Search { .. } => unreachable!(),
         Commands::Doctor { namespace } => {
             let row = client
                 .query_one("SELECT mind.doctor($1)", &[&namespace])

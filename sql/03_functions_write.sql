@@ -222,10 +222,10 @@ BEGIN
             mind._sha256_hex(v_chunk_text)
         ) RETURNING id INTO v_chunk_id;
 
-        INSERT INTO mind.embedding_queue (target_kind, target_id, content)
-        VALUES ('source_chunk', v_chunk_id, v_chunk_text)
+        INSERT INTO mind.embedding_queue (target_kind, target_id, content, title)
+        VALUES ('source_chunk', v_chunk_id, v_chunk_text, p_title)
         ON CONFLICT (tenant_id, target_kind, target_id) DO UPDATE SET
-            content = EXCLUDED.content, status = 'pending', attempts = 0, last_error = NULL;
+            content = EXCLUDED.content, title = EXCLUDED.title, status = 'pending', attempts = 0, last_error = NULL;
 
         v_idx := v_idx + 1;
         v_chunks_count := v_chunks_count + 1;
@@ -239,6 +239,13 @@ BEGIN
         'chunks_created', v_chunks_count
     );
 END;
+$$;
+
+-- PGlite can trap in pgvector's text input routine inside a PL/pgSQL loop.
+-- Use the array conversion for both JSON arrays and stringified vectors.
+CREATE OR REPLACE FUNCTION mind._parse_embedding(p_value TEXT)
+RETURNS vector LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
+    SELECT translate(NULLIF(btrim(p_value), ''), '[]', '{}')::real[]::vector;
 $$;
 
 -- ----------------------------------------------------------------------------
@@ -270,10 +277,10 @@ DECLARE
     v_chunk_text   TEXT;
     v_chunk_id     UUID;
     v_vec          vector;
-    v_vec_mm       vector;
     v_embed_stat   TEXT;
     v_idx          INT := 0;
     v_chunks_count INT := 0;
+    v_backfilled   INT := 0;
 BEGIN
     IF p_chunks IS NULL OR jsonb_typeof(p_chunks) <> 'array' THEN
         RAISE EXCEPTION 'p_chunks must be a JSONB array';
@@ -291,6 +298,49 @@ BEGIN
       AND deleted_at IS NULL;
 
     IF FOUND AND v_existing_h = v_content_hash AND NOT COALESCE(p_force, FALSE) THEN
+        -- A later inline --embed pass may supply missing vectors for the
+        -- same content. Keep chunk IDs and skip jobs already held by a worker.
+        IF jsonb_path_exists(p_chunks, '$[*].embedding') THEN
+            WITH incoming AS (
+                SELECT item, row_number() OVER (ORDER BY ord) - 1 AS idx
+                FROM jsonb_array_elements(p_chunks) WITH ORDINALITY AS x(item, ord)
+                WHERE btrim(COALESCE(item->>'content', '')) <> ''
+            ), pending AS (
+                SELECT q.id AS job, c.id, i.item
+                FROM incoming i
+                JOIN mind.source_chunks c ON c.source_id = v_existing_id
+                    AND c.chunk_index = i.idx AND c.content = btrim(i.item->>'content')
+                JOIN mind.embedding_queue q ON q.tenant_id = c.tenant_id
+                    AND q.target_kind = 'source_chunk' AND q.target_id = c.id
+                WHERE c.embedding IS NULL AND q.status IN ('pending', 'failed')
+                    AND NULLIF(btrim(i.item->>'embedding'), '') IS NOT NULL
+                FOR UPDATE OF q SKIP LOCKED
+            ), targets AS (
+                SELECT * FROM pending
+                UNION ALL
+                -- Image metadata has no text job. A model change also needs a
+                -- fresh vector even if the source content hash hasn't changed.
+                SELECT NULL, c.id, i.item
+                FROM incoming i
+                JOIN mind.source_chunks c ON c.source_id = v_existing_id
+                    AND c.chunk_index = i.idx AND c.content = btrim(i.item->>'content')
+                WHERE NULLIF(btrim(i.item->>'embedding'), '') IS NOT NULL
+                  AND NULLIF(i.item->>'embedding_model', '') IS NOT NULL
+                  AND ((c.modality = 'image' AND c.embedding IS NULL)
+                    OR (c.embedding IS NOT NULL AND c.embedding_model IS DISTINCT FROM i.item->>'embedding_model'))
+            ), filled AS (
+                UPDATE mind.source_chunks c
+                SET embedding = mind._parse_embedding(p.item->>'embedding'),
+                    embedding_model = COALESCE(p.item->>'embedding_model', 'external'),
+                    embedding_status = 'embedded', embedded_at = now()
+                FROM targets p WHERE c.id = p.id
+                RETURNING p.job
+            ), completed AS (
+                UPDATE mind.embedding_queue q SET status = 'completed', last_error = NULL
+                FROM filled f WHERE q.id = f.job
+            )
+            SELECT count(*) INTO v_backfilled FROM filled;
+        END IF;
         RETURN jsonb_build_object(
             'source_id', v_existing_id,
             'uri', p_uri,
@@ -298,6 +348,7 @@ BEGIN
             'source_kind', v_kind,
             'content_hash', v_content_hash,
             'unchanged', TRUE,
+            'embeddings_backfilled', v_backfilled,
             'chunks_created', 0
         );
     END IF;
@@ -329,22 +380,15 @@ BEGIN
             CONTINUE;
         END IF;
 
-        v_vec := CASE
-            WHEN NULLIF(btrim(COALESCE(v_item->>'embedding', '')), '') IS NOT NULL
-            THEN (v_item->>'embedding')::vector
-            ELSE NULL
-        END;
-        v_vec_mm := CASE
-            WHEN NULLIF(btrim(COALESCE(v_item->>'embedding_multimodal', '')), '') IS NOT NULL
-            THEN (v_item->>'embedding_multimodal')::vector
-            ELSE NULL
-        END;
-        v_embed_stat := CASE WHEN v_vec IS NOT NULL OR v_vec_mm IS NOT NULL THEN 'embedded' ELSE 'pending' END;
+        v_vec := mind._parse_embedding(v_item->>'embedding');
+        v_embed_stat := CASE WHEN v_vec IS NOT NULL THEN 'embedded'
+                             WHEN btrim(v_item->>'modality') = 'image' THEN 'skipped'
+                             ELSE 'pending' END;
 
         INSERT INTO mind.source_chunks (
             source_id, chunk_index, content, content_hash,
             line_start, line_end, language, symbol_name, symbol_kind, modality,
-            embedding, embedding_multimodal, embedding_model, embedding_status, embedded_at, metadata
+            embedding, embedding_model, embedding_status, embedded_at, metadata
         ) VALUES (
             v_source_id, v_idx, v_chunk_text,
             mind._sha256_hex(v_chunk_text),
@@ -354,18 +398,18 @@ BEGIN
             NULLIF(btrim(COALESCE(v_item->>'symbol_name', '')), ''),
             NULLIF(btrim(COALESCE(v_item->>'symbol_kind', '')), ''),
             COALESCE(NULLIF(btrim(v_item->>'modality'), ''), 'text'),
-            v_vec, v_vec_mm,
-            CASE WHEN v_vec IS NOT NULL OR v_vec_mm IS NOT NULL THEN COALESCE(v_item->>'embedding_model', 'external') ELSE NULL END,
+            v_vec,
+            CASE WHEN v_vec IS NOT NULL THEN COALESCE(v_item->>'embedding_model', 'external') ELSE NULL END,
             v_embed_stat,
-            CASE WHEN v_vec IS NOT NULL OR v_vec_mm IS NOT NULL THEN now() ELSE NULL END,
+            CASE WHEN v_vec IS NOT NULL THEN now() ELSE NULL END,
             COALESCE(v_item->'metadata', '{}'::jsonb)
         ) RETURNING id INTO v_chunk_id;
 
         IF v_vec IS NULL AND COALESCE(NULLIF(btrim(v_item->>'modality'), ''), 'text') = 'text' THEN
-            INSERT INTO mind.embedding_queue (target_kind, target_id, content)
-            VALUES ('source_chunk', v_chunk_id, v_chunk_text)
+            INSERT INTO mind.embedding_queue (target_kind, target_id, content, title)
+            VALUES ('source_chunk', v_chunk_id, v_chunk_text, p_title)
             ON CONFLICT (tenant_id, target_kind, target_id) DO UPDATE SET
-                content = EXCLUDED.content, status = 'pending', attempts = 0, last_error = NULL;
+                content = EXCLUDED.content, title = EXCLUDED.title, status = 'pending', attempts = 0, last_error = NULL;
         END IF;
 
         v_idx := v_idx + 1;
@@ -415,20 +459,21 @@ BEGIN
 
     INSERT INTO mind.memories (
         namespace, type, title, content, aliases,
-        embedding, embedding_status, embedded_at,
+        embedding, embedding_model, embedding_status, embedded_at,
         confidence, importance, trust, source_refs,
         valid_from, metadata
     ) VALUES (
         COALESCE(p_namespace, 'default'), p_type, p_title, p_content, COALESCE(p_aliases, '{}'),
-        p_embedding, v_embed_stat, CASE WHEN p_embedding IS NOT NULL THEN now() ELSE NULL END,
+        p_embedding, CASE WHEN p_embedding IS NOT NULL THEN NULLIF(current_setting('mind.embedding_model', true), '') END,
+        v_embed_stat, CASE WHEN p_embedding IS NOT NULL THEN now() ELSE NULL END,
         v_conf, v_imp, p_trust, COALESCE(p_source_refs, '[]'::jsonb),
         COALESCE(p_valid_from, now()), COALESCE(p_metadata, '{}'::jsonb)
     ) RETURNING id INTO v_id;
 
     -- Enqueue for async embedding if caller did not supply a vector
     IF p_embedding IS NULL THEN
-        INSERT INTO mind.embedding_queue (target_kind, target_id, content)
-        VALUES ('memory', v_id, COALESCE(p_title || ': ', '') || p_content)
+        INSERT INTO mind.embedding_queue (target_kind, target_id, content, title)
+        VALUES ('memory', v_id, p_content, p_title)
         ON CONFLICT (tenant_id, target_kind, target_id) DO NOTHING;
     END IF;
 

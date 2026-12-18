@@ -14,9 +14,9 @@ QuixiMind is not an SDK, an agent framework, or a language-locked service. **The
 
 1. **The PostgreSQL port is the API.** All cognitive state and deterministic logic live in the `mind.*` SQL schema (~15 tables, ~55 functions). Build whatever software you want around it in any programming language.
 2. **Stock PostgreSQL + PGLite portability.** Requires **only** `vector` (`pgvector`) and `pg_trgm`—**no `pgcrypto`, no Apache AGE, no `pg_http`**. Runs identically on zero-Docker embedded **PGLite WASM**, Docker (`pgvector/pgvector:pg16`), Supabase, Neon, AWS RDS, and local Postgres.
-3. **Keyless by default, hybrid when embedded.** `mind.recall()` and `mind.search_sources()` work out of the box with `query_embedding = NULL` (FTS + `pg_trgm` + exact alias/title + 1-hop `memory_neighborhoods` + deterministic intent + source-prefix boosts) and automatically fuse `pgvector` HNSW cosine similarity via RRF when vectors are supplied (e.g., via local **[QuixiAI/embeddinggemma.c](https://github.com/QuixiAI/embeddinggemma.c)**).
+3. **Local embeddings by default, keyless SQL support.** `mind.recall()` and `mind.search_sources()` work out of the box with `query_embedding = NULL` (FTS + `pg_trgm` + exact alias/title + 1-hop `memory_neighborhoods` + deterministic intent + source-prefix boosts) and automatically fuse `pgvector` HNSW cosine similarity via RRF when vectors are supplied (e.g., via local **[QuixiAI/embeddinggemma.c](https://github.com/QuixiAI/embeddinggemma.c)**).
 4. **Two content layers + Zero-Copy Working Desk.**
-   - **Layer 1 (Verbatim Evidence):** `mind.sources` & `mind.source_chunks` store `markdown`, `code` (with symbol definitions), `image` (multimodal `vector(1024)`), `text`, and **`conversation` turns** (`mind.record_turn`) with O(1) `content_hash` idempotency and exact line citations.
+   - **Layer 1 (Verbatim Evidence):** `mind.sources` & `mind.source_chunks` store `markdown`, `code` (with symbol definitions), `image` (shared text and image `vector(768)`), `text`, and **`conversation` turns** (`mind.record_turn`) with O(1) `content_hash` idempotency and exact line citations.
    - **Layer 2 (Distilled Beliefs):** `mind.memories` stores bitemporal (`valid_from` / `valid_until`) `episodic`, `semantic`, `procedural`, `preference`, and `goal` claims with computed-on-read decay, auto-reinforcement, and compression fidelity receipts.
    - **Working Desk (`mind.desk_items`):** Lightweight zero-copy pointers to hot chunks or memories for an active session, with pinning and idle GC.
 5. **Calibrated, audited beliefs.** `mind.add_evidence()` updates confidence via `residual_v1`, deduplicates non-independent sources, links `SUPPORTS`/`CONTRADICTS` edges, and appends to a SHA-256 hash-chained `mind.belief_events` ledger.
@@ -27,18 +27,34 @@ QuixiMind is not an SDK, an agent framework, or a language-locked service. **The
 
 ## Quickstart
 
-### Option A: One-Liner Install + Prebuilt Docker DB (Zero Source Clone)
+### Option A — Install the local runtime
 
-**macOS & Linux** (installs native `qm` Rust CLI + starts `ghcr.io/quixiai/quiximind:latest` on port `5439`):
-```bash
-curl -fsSL https://raw.githubusercontent.com/QuixiAI/QuixiMind/main/install.sh | sh -s -- --docker --port 5439
-qm doctor
+From a checkout on macOS or Linux, run `sh install.sh`. Building from source needs Bun, Rust, Make, a C compiler, curl and tar. After a full release is published, the following commands install the prebuilt package without a compiler, Bun, Docker or a separate embedding server.
+
+**macOS and Linux**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/QuixiAI/QuixiMind/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-**Windows (PowerShell):**
+**Windows PowerShell**
+
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/QuixiAI/QuixiMind/main/install.ps1))) -Docker -Port 5439
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/QuixiAI/QuixiMind/main/install.ps1)))
 ```
+
+Setup downloads the pinned EmbeddingGemma 2 model and vision projector once (about 825 MiB). It checks both SHA-256 digests and tests PGlite, text and image embeddings. The installer uses a temporary database. Your data lives in `~/.quiximind/brain.pglite` by default. Run `qm setup` to repeat the checks. Set `QUIXIMIND_EMBEDDING_URL=off` before installation and during use to skip the model entirely.
+
+```sh
+qm ingest ./notes
+qm search "What did we decide?"
+qm search --image ./photo.jpg --modality image
+```
+
+For an MCP client, use `qm` as the command and `["mcp"]` as its arguments. Use the absolute path printed by the installer if the client has a different PATH. Each active process manages its own loopback embedding server, and subsequent launches reuse the cached files.
+
+`qm mcp`, `qm http`, `qm search` and `qm ingest` use PGlite unless you set `DATABASE_URL`. The other native database commands, including `qm doctor` and `qm recall`, require PostgreSQL. Pass `--docker` to the Unix installer or `-Docker` to the Windows installer to start PostgreSQL too. Set the printed `DATABASE_URL` for all commands to use that database.
 
 **Or run the prebuilt public GHCR container directly:**
 ```bash
@@ -65,6 +81,10 @@ cd mcp && bun install
 bun run ingest ../README.md          # creates & auto-migrates ~/.quiximind/brain.pglite
 bun run start                        # stdio MCP server on embedded PGLite
 ```
+
+QuixiMind launches [EmbeddingGemma 2 as a local sidecar](mcp/README.md#text-and-image-embeddings) on a unique loopback port. Source runs reuse a local build in `~/embeddinggemma.c` if available. Otherwise QuixiMind downloads and builds the pinned engine on first use. Set `QUIXIMIND_EMBEDDING_URL=off` to disable it or supply a URL to use an external server.
+
+To try [image search](mcp/README.md#image-search) from `mcp/`, run `bun run ingest /path/to/photos` followed by `bun run search "red bicycle" --modality image`. Use `bun run search --image /path/to/example.jpg` to find related images and text.
 
 ### Option D: From Source (Docker Compose)
 
@@ -128,12 +148,45 @@ QuixiMind separates access along three orthogonal axes, all enforced by PostgreS
 | Function | Purpose |
 |---|---|
 | `mind.recall(query_text, query_embedding DEFAULT NULL, opts JSONB)` | Intent-aware hybrid `pgvector` HNSW (`relaxed_order`) + FTS + alias/title + 1-hop `memory_neighborhoods` + RRF + auto-reinforce + `scope` + `create_safety` |
-| `mind.search_sources(query_text, query_embedding, opts, multimodal_embedding)` | Per-source max-pooled Layer 1 search with intent, URI-prefix boosts/exclusions, code & multimodal filters, exact line citations |
+| `mind.search_sources(query_text, query_embedding, opts)` | Layer 1 search with typed source links, lexical and vector ranking, URI boosts/exclusions, code and multimodal filters, and line citations |
 | `mind.find_symbol(symbol, language, namespace, limit)` | Exact/prefix lookup for indexed code symbol definitions |
 | `mind.subgraph(seed_ids, depth, rel_types, budget, namespace)` | `WITH RECURSIVE` multi-hop relational subgraph expansion with per-hop ACLs |
 | `mind.belief_history(memory_id)` / `mind.as_of(timestamp, ...)` / `mind.find_conflicts(...)` | Audited belief lineage, bitemporal snapshots, and active `CONTRADICTS` pairs |
 | `mind.doctor(namespace)` / `mind.repair(apply DEFAULT FALSE)` | 9 read-only integrity/RLS/hash-chain/queue checks + dry-run-by-default safe self-healing |
 | `mind.stats(namespace)` | Tenant/owner/namespace telemetry |
+
+Current recall uses the interval `valid_from <= now() < valid_until`, with an open end when `valid_until` is null. Even `include_superseded` excludes future starts. For a historical snapshot, `mind.as_of(t)` uses the last applied confidence recorded by `t`. Backdated claims appear only once recorded. Deleted memories remain hidden.
+
+Source search can follow explicit links in either direction. For example, given two existing sources in the same owner scope and namespace, with `North Star` as the organization's title, run the following within your tenant context.
+
+```sql
+SELECT mind.link('source', 'people/riley', 'FOUNDED', 'source', 'org/north-star');
+SELECT mind.search_sources('Who founded North Star?');
+```
+
+The linked person ranks first with `evidence_kind = 'graph_relation'` and the supporting edge in `graph_links`. The parser recognizes common questions about founding, employment, projects, investments, advising, ownership, management, links, dependencies and shared neighbors such as “What connects A and B?” It resolves names against visible titles, aliases, URIs and URI basenames. It requires active, stored links. Other phrasing falls back to regular search.
+
+### Ranking, automatic context and multi-hop search
+
+`mind.search_sources` and `mind.recall` rerank up to three times the requested limit (100 candidates maximum) inside the database. This deterministic second pass combines the existing fusion score with cosine similarity, name matches, and query terms weighted by how rare they are in the candidate set. For compound questions it rewards evidence covering each clause. The original score remains in `score` and the new score appears in `rerank_score`. Set `local_rerank` to `false` to skip the second pass. An external cross-encoder is optional.
+
+Use `context: true` when automatically adding evidence to a conversation. The filter requires a named match, a matching relationship or code symbol, or corroborating terms in the body. A high vector similarity alone is insufficient. Ordinary search keeps nearest neighbors available. In context mode, pass the source URIs already visible to the conversation in `seen_uris`. The caller maintains this list within the active namespace. Rejected memories receive no reinforcement.
+
+```sql
+SELECT mind.search_sources('Notes on North Star?', NULL,
+    '{"context":true, "seen_uris":["org/north-star"]}');
+SELECT mind.search_sources('Who manages the founder of North Star?');
+SELECT mind.search_sources('North Star', NULL,
+    '{"relation_path":["-FOUNDED","-MANAGES"]}');
+SELECT mind.search_sources('What calls computeScore?');
+SELECT mind.search_sources('What does computeScore call?');
+```
+
+For an explicit path, supply a source name or URI and one to three steps. A plus sign follows an outgoing edge and a minus sign follows an incoming edge. The search excludes cycles, checks access and edge validity at every step, and keeps up to 32 neighbors per intermediate expansion, ordered by weight. Only matching endpoints are returned. The parser also recognizes nested questions about a founder, owner, manager, employer or advisor. For unlinked documents, keyless search can retrieve evidence from separate clauses joined by “and” or “versus”.
+
+Code search recognizes definitions, references, callers, imports, and calls made by an indexed function. It cites the matched chunk and its line range. Matching relies on symbol names and source text. Dynamic dispatch, shadowed names, generated code and import aliases can produce ambiguous or incomplete results. Reingest existing code with `--force` to pick up newly recognized TypeScript and JavaScript methods and arrow functions.
+
+The [retrieval benchmarks](mcp/bench/README.md) use GBrain's fixtures and scorers, with keyless runs for both engines and local EmbeddingGemma runs for QuixiMind.
 
 ### Consolidated RecMem & Zero-Copy Desk (`sql/03b_functions_recmem_desk.sql`)
 | Function | Purpose |

@@ -1,6 +1,7 @@
+import { prepareImage, storeImage, decodeImage, imageQuery, InvalidImage } from "./images.js";
 import { openMindDb } from "./db.js";
-import { loadEmbedConfig, tryEmbedOne } from "./embed.js";
-import { loadRerankConfig, tryRerank } from "./rerank.js";
+import { documentText, loadServiceEmbeddings, tryEmbedOne } from "./embed.js";
+import { loadRerankConfig, rankResponse } from "./rerank.js";
 
 /**
  * Thin OAuth Bearer-token HTTP API gateway for QuixiMind.
@@ -12,8 +13,8 @@ import { loadRerankConfig, tryRerank } from "./rerank.js";
 const PORT = Number(process.env.QUIXIMIND_HTTP_PORT ?? "4389");
 const HOST = process.env.QUIXIMIND_HTTP_HOST ?? "127.0.0.1";
 
-const db = await openMindDb();
-const embedCfg = loadEmbedConfig();
+const embedCfg = await loadServiceEmbeddings();
+const db = await openMindDb(embedCfg.model);
 const rerankCfg = loadRerankConfig();
 
 interface AuthResult {
@@ -60,7 +61,7 @@ Bun.serve({
       return jsonResponse({ error: "unauthorized", reason: auth.reason }, 401);
     }
 
-    const isWrite = req.method === "POST";
+    const isWrite = req.method === "POST" && url.pathname !== "/search-sources";
     if (isWrite && auth.role === "reader") {
       return jsonResponse({ error: "forbidden", reason: "reader_role_cannot_write" }, 403);
     }
@@ -69,49 +70,78 @@ Bun.serve({
       if (url.pathname === "/recall" && req.method === "GET") {
         const q = url.searchParams.get("q") ?? "";
         const limit = Number(url.searchParams.get("limit") ?? "10");
+        if (!Number.isInteger(limit) || limit < 1 || limit > 100) return jsonResponse({ error: "invalid_limit" }, 400);
+        const context = url.searchParams.get("context") === "true";
+        const local_rerank = url.searchParams.get("local_rerank") !== "false";
         const namespace = url.searchParams.get("namespace") ?? "default";
         const vec = await tryEmbedOne(q, "search_query", embedCfg);
-        const fetchLimit = rerankCfg.url ? Math.min(50, limit * 3) : limit;
+        const fetchLimit = rerankCfg.url ? Math.min(100, limit * 3) : limit;
 
         const res = await db.withContext(auth.tenant_id, auth.principal_id, async (tx) => {
           const rows = await tx.query<{ result: Record<string, unknown> }>(
-            "SELECT mind.recall($1, $2::vector, $3::jsonb) AS result",
-            [q, vec, JSON.stringify({ limit: fetchLimit, namespace })]
+            "SELECT mind.recall($1, $2::vector, $3::text::jsonb) AS result",
+            [q, vec, JSON.stringify({ limit: fetchLimit, namespace, context, local_rerank })]
           );
           return rows[0].result;
         }, auth.owner_id ?? null);
 
-        const rawItems = (res.results as Array<Record<string, unknown>>) ?? [];
-        const reranked = await tryRerank(q, rawItems, (r) => String(r.content ?? ""), limit, rerankCfg);
-        return jsonResponse({ ...res, reranked: reranked.reranked, count: reranked.items.length, results: reranked.items });
+        return jsonResponse(await rankResponse(res, q, limit, rerankCfg));
       }
 
-      if (url.pathname === "/search-sources" && req.method === "GET") {
-        const q = url.searchParams.get("q") ?? "";
+      if (url.pathname === "/ingest-image" && req.method === "POST") {
+        const body = await req.json() as Record<string, unknown>;
+        if (typeof body?.uri !== "string" || !body.uri.trim() ||
+            (body.caption !== undefined && typeof body.caption !== "string")) {
+          return jsonResponse({ error: "invalid_image_metadata" }, 400);
+        }
+        const image = await prepareImage(body.uri.trim(), decodeImage(body.image_base64), embedCfg, body.caption);
+        const namespace = String(body.namespace ?? "default");
+        const result = await db.withContext(auth.tenant_id, auth.principal_id,
+          tx => storeImage(tx, image, namespace), auth.owner_id ?? null);
+        return jsonResponse(result, result.unchanged ? 200 : 201);
+      }
+
+      if (url.pathname === "/search-sources" && ["GET", "POST"].includes(req.method)) {
+        const body = req.method === "POST" ? await req.json() as Record<string, unknown> : {};
+        const q = String(body?.query ?? url.searchParams.get("q") ?? "");
+        const data = body?.image_base64;
+        if (!q.trim() && data === undefined) return jsonResponse({ error: "missing_query" }, 400);
+        const modality = url.searchParams.get("modality") ?? undefined;
+        if (modality && !["image", "text"].includes(modality)) return jsonResponse({ error: "invalid_modality" }, 400);
         const limit = Number(url.searchParams.get("limit") ?? "10");
+        if (!Number.isInteger(limit) || limit < 1 || limit > 100) return jsonResponse({ error: "invalid_limit" }, 400);
+        const context = url.searchParams.get("context") === "true";
+        const local_rerank = url.searchParams.get("local_rerank") !== "false";
         const namespace = url.searchParams.get("namespace") ?? "default";
         const language = url.searchParams.get("language") ?? undefined;
-        const vec = await tryEmbedOne(q, "search_query", embedCfg);
-        const fetchLimit = rerankCfg.url ? Math.min(50, limit * 3) : limit;
+        const seen_uris = url.searchParams.getAll("seen_uri");
+        const path = url.searchParams.getAll("step");
+        if (path.length > 3 || path.some(step => !/^[+-][a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(step))) {
+          return jsonResponse({ error: "invalid_relation_path" }, 400);
+        }
+        if (seen_uris.length > 200) return jsonResponse({ error: "too_many_seen_uris" }, 400);
+        const source_kind = url.searchParams.get("source_kind") ?? undefined;
+        const vec = data !== undefined ? await imageQuery(data, embedCfg, q)
+          : await tryEmbedOne(q, source_kind === "code" || language ? "code_query" : "search_query", embedCfg);
+        const fetchLimit = data === undefined && rerankCfg.url ? Math.min(100, limit * 3) : limit;
 
         const res = await db.withContext(auth.tenant_id, auth.principal_id, async (tx) => {
           const rows = await tx.query<{ result: Record<string, unknown> }>(
-            "SELECT mind.search_sources($1, $2::vector, $3::jsonb) AS result",
-            [q, vec, JSON.stringify({ limit: fetchLimit, namespace, language })]
+            "SELECT mind.search_sources($1, $2::vector, $3::text::jsonb) AS result",
+            [q, vec, JSON.stringify({ limit: fetchLimit, namespace, language, source_kind, modality, context, local_rerank,
+              seen_uris, relation_path: path.length ? path : undefined })]
           );
           return rows[0].result;
         }, auth.owner_id ?? null);
 
-        const rawItems = (res.results as Array<Record<string, unknown>>) ?? [];
-        const reranked = await tryRerank(q, rawItems, (r) => String(r.snippet ?? ""), limit, rerankCfg);
-        return jsonResponse({ ...res, reranked: reranked.reranked, count: reranked.items.length, results: reranked.items });
+        return jsonResponse(await rankResponse(res, q, limit, data !== undefined ? { ...rerankCfg, url: null } : rerankCfg));
       }
 
       if (url.pathname === "/remember" && req.method === "POST") {
         const body = (await req.json()) as Record<string, unknown>;
         const content = String(body.content ?? "");
         const title = body.title ? String(body.title) : null;
-        const vec = await tryEmbedOne(title ? `${title}: ${content}` : content, "search_document", embedCfg);
+        const vec = await tryEmbedOne(documentText(title, content, embedCfg), "search_document", embedCfg);
         const res = await db.withContext(auth.tenant_id, auth.principal_id, async (tx) => {
           const rows = await tx.query<{ result: unknown }>(
             `SELECT mind.remember(
@@ -149,6 +179,9 @@ Bun.serve({
 
       return jsonResponse({ error: "not_found" }, 404);
     } catch (err) {
+      if (err instanceof InvalidImage || err instanceof SyntaxError) {
+        return jsonResponse({ error: "invalid_request", message: err.message }, 400);
+      }
       return jsonResponse({ error: "internal_error", message: String(err) }, 500);
     }
   },

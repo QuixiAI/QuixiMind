@@ -18,9 +18,6 @@ CREATE INDEX IF NOT EXISTS idx_source_chunks_content_trgm
 CREATE INDEX IF NOT EXISTS idx_source_chunks_embedding
     ON mind.source_chunks USING hnsw (embedding vector_cosine_ops)
     WHERE embedding IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_source_chunks_embedding_multimodal
-    ON mind.source_chunks USING hnsw (embedding_multimodal vector_cosine_ops)
-    WHERE embedding_multimodal IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_source_chunks_symbol
     ON mind.source_chunks (tenant_id, lower(symbol_name))
     WHERE symbol_name IS NOT NULL;

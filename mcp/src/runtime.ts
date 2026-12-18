@@ -1,0 +1,12 @@
+// Single entry point for the compiled runtime shipped with qm.
+const [command] = process.argv.splice(2, 1);
+switch (command) {
+  case "setup": await import("./setup.js"); break;
+  case "mcp": await import("./index.js"); break;
+  case "http": await import("./http.js"); break;
+  case "worker": await import("./worker.js"); break;
+  case "ingest": await (await import("./ingest.js")).ingest(); break;
+  case "search": await import("./search.js"); break;
+  default: throw new Error("Expected setup, mcp, http, worker, ingest or search");
+}
+export {};

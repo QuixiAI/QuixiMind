@@ -5,6 +5,7 @@
 
 param(
     [switch]$Docker,
+    [string]$Archive,
     [int]$Port = 5439,
     [string]$Version = "latest",
     [string]$Repo = "QuixiAI/QuixiMind",
@@ -30,19 +31,30 @@ try {
     $ZipPath = Join-Path $TmpDir $Asset
     $SumsPath = Join-Path $TmpDir "SHA256SUMS.txt"
 
-    Write-Host "Downloading $Asset from $Repo ($Version)..."
-    Invoke-WebRequest -Uri "$BaseUrl/$Asset" -OutFile $ZipPath
-    Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
+    if ($Archive) {
+        $ZipPath = (Resolve-Path -LiteralPath $Archive).Path
+        $Asset = Split-Path -Leaf $ZipPath
+        $SumsPath = Join-Path (Split-Path -Parent $ZipPath) "SHA256SUMS.txt"
+    } else {
+        Write-Host "Downloading $Asset from $Repo ($Version)..."
+        Invoke-WebRequest -Uri "$BaseUrl/$Asset" -OutFile $ZipPath -UseBasicParsing
+        Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath -UseBasicParsing
+    }
 
-    $ExpectedLine = Select-String -Path $SumsPath -Pattern " $Asset`$" | Select-Object -First 1
+    $ExpectedLine = Select-String -LiteralPath $SumsPath -Pattern ("\s" + [regex]::Escape($Asset) + '$') | Select-Object -First 1
     if (-not $ExpectedLine) { throw "Checksum entry not found for $Asset" }
     $ExpectedHash = ($ExpectedLine.Line -split "\s+")[0].ToLower()
     $ActualHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLower()
     if ($ExpectedHash -ne $ActualHash) { throw "SHA-256 mismatch for $Asset" }
 
     Expand-Archive -Path $ZipPath -DestinationPath $TmpDir -Force
+    if (-not (Test-Path (Join-Path $TmpDir "quiximind\embeddinggemma.exe"))) { throw "Incomplete package" }
+    & (Join-Path $TmpDir "qm.exe") setup
+    if ($LASTEXITCODE -ne 0) { throw "QuixiMind setup failed" }
+    Copy-Item (Join-Path $TmpDir "quiximind") -Destination $InstallDir -Recurse -Force
     Copy-Item (Join-Path $TmpDir "qm.exe") (Join-Path $InstallDir "qm.exe") -Force
-    Write-Host "Installed qm.exe to $InstallDir (SHA-256 verified)"
+    $env:Path = "$InstallDir;$env:Path"
+    Write-Host "Installed qm.exe to $InstallDir (SHA-256 verified). Start MCP with qm mcp."
 
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     if ($UserPath -notlike "*$InstallDir*") {
@@ -61,6 +73,15 @@ if ($Docker) {
         -v quiximind_data:/var/lib/postgresql/data `
         $Image | Out-Null
 
+    if ($LASTEXITCODE -ne 0) { throw "Docker failed to start QuixiMind" }
+    for ($i = 0; $i -lt 30; $i++) {
+        docker exec quiximind pg_isready -h 127.0.0.1 -U quiximind -d quiximind | Out-Null
+        if ($LASTEXITCODE -eq 0) { break }
+        Start-Sleep -Seconds 1
+    }
+    if ($LASTEXITCODE -ne 0) { throw "PostgreSQL failed to become ready" }
+    & (Join-Path $InstallDir "qm.exe") --database-url "postgres://quiximind_app:quiximind_app@127.0.0.1:${Port}/quiximind" doctor | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "QuixiMind database check failed" }
     Write-Host "QuixiMind is running!"
     Write-Host "  DATABASE_URL=postgres://quiximind_app:quiximind_app@127.0.0.1:${Port}/quiximind"
 }

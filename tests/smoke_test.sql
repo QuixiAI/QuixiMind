@@ -86,6 +86,14 @@ BEGIN
     ASSERT (v_recall->>'count')::int = 1, 'search_sources should find retrieval.md';
     ASSERT (v_recall->'results'->0->>'line_start')::int = 2, 'Expected exact line_start citation';
 
+    -- Equal lexical scores must not fall back to the generated source IDs.
+    PERFORM mind.ingest_source('docs/b.md', 'Lunar telemetry', 'Overview');
+    PERFORM mind.ingest_source('docs/a.md', 'Lunar telemetry', 'Overview');
+    PERFORM mind.ingest_source('docs/z.md', 'Lunar telemetry', 'Guide to lunar telemetry');
+    v_recall := mind.search_sources('lunar telemetry');
+    ASSERT v_recall->'results'->0->>'uri' = 'docs/z.md', 'Title phrase wins a lexical tie';
+    ASSERT v_recall->'results'->1->>'uri' = 'docs/a.md', 'Remaining tied pages sort by URI';
+
     v_m1 := mind.remember(
         p_content     := 'Project Helios launches on October 12.',
         p_type        := 'semantic',
@@ -427,6 +435,106 @@ BEGIN
     END;
 
     RAISE NOTICE 'QuixiMind pure-SQL + multi-tenant RLS + owner_id + ACL + Code/Intent + RecMem/Desk + Doctor smoke test PASSED!';
+END;
+$$;
+
+-- The bodies deliberately omit the relationships. Only visible, current
+-- source edges should supply answers, even when lexical search has no hits.
+DO $$
+DECLARE
+    result JSONB;
+    reader JSONB;
+BEGIN
+    PERFORM mind.set_context('graph_test', NULL, true, NULL);
+    PERFORM mind.ingest_source('org/red', 'Organization', 'Red Kites', p_aliases := ARRAY['RK']);
+    PERFORM mind.ingest_source('org/blue', 'Organization', 'Blue Robins');
+    PERFORM mind.ingest_source('people/kim', 'Person', 'Kim');
+    PERFORM mind.ingest_source('people/pat', 'Person', 'Pat');
+    PERFORM mind.link('source', 'people/kim', 'works_at', 'source', 'org/red');
+    PERFORM mind.link('source', 'people/kim', 'advises', 'source', 'org/blue');
+    PERFORM mind.link('source', 'people/pat', 'founded', 'source', 'org/red');
+    PERFORM mind.link('source', 'people/kim', 'manages', 'source', 'people/pat');
+    PERFORM mind.link('source', 'people/pat', 'works_at', 'source', 'org/blue');
+    UPDATE mind.edges SET valid_until = now() WHERE src_id = 'people/pat' AND dst_id = 'org/blue';
+    PERFORM mind.link('source', 'people/pat', 'works_at', 'source', 'org/red');
+    UPDATE mind.edges SET valid_from = now() + interval '1 day'
+        WHERE src_id = 'people/pat' AND dst_id = 'org/red' AND rel_type = 'WORKS_AT';
+
+    result := mind.search_sources('Who works for RK?');
+    ASSERT (result->>'count')::int = 1 AND result->'results'->0->>'uri' = 'people/kim',
+        'Alias resolution must honor relation type and time';
+    ASSERT result->'results'->0->>'evidence_kind' = 'graph_relation'
+        AND result->'results'->0->'graph_links'->0->>'relation' = 'WORKS_AT',
+        'Graph answers must expose the matching edge';
+    ASSERT mind.search_sources('Where does Kim work?')->'results'->0->>'uri' = 'org/red',
+        'Outgoing traversal must find the employer';
+    result := mind.search_sources('Who links Red Kites with Blue Robins?');
+    ASSERT (result->>'count')::int = 1 AND result->'results'->0->>'uri' = 'people/kim'
+        AND jsonb_array_length(result->'results'->0->'graph_links') = 2,
+        'Common neighbors require two live edges';
+    ASSERT (mind.search_sources('Who founded Red Kites?', NULL, '{"language":"rust"}')->>'count')::int = 0,
+        'Graph hits must honor chunk filters';
+    ASSERT (mind.search_sources('Who works at RK?', NULL, '{"namespace":"other"}')->>'count')::int = 0,
+        'Graph hits must honor namespaces';
+    reader := mind.mint_token('graph-reader@example.com', 'reader', ARRAY['default'], ARRAY['org/blue', 'people/pat']);
+    PERFORM mind.set_context('graph_test', (reader->>'principal_id')::uuid, true, NULL);
+    ASSERT (mind.search_sources('Who advises Blue Robins?')->>'count')::int = 0,
+        'An inaccessible anchor must not reveal its neighbors';
+    ASSERT (mind.search_sources('Who founded Red Kites?')->>'count')::int = 0,
+        'An inaccessible neighbor must not appear in graph results';
+    ASSERT (mind.search_sources('Who manages the founder of Red Kites?')->>'count')::int = 0,
+        'A hidden bridge must not connect two visible endpoints';
+    RAISE NOTICE 'QuixiMind source relationship search PASSED!';
+END;
+$$;
+
+-- A later revision must not change a historical answer. Use event timestamps,
+-- since now() is fixed at the start of the surrounding transaction.
+DO $$
+DECLARE
+    present_id UUID;
+    future_id UUID;
+    created TIMESTAMPTZ;
+    revised TIMESTAMPTZ;
+    result JSONB;
+BEGIN
+    PERFORM mind.set_context('temporal_test', NULL, true, NULL);
+    present_id := (mind.remember('Deploy to Dublin', p_title := 'Dublin',
+        p_confidence := 0.6, p_valid_from := now() - interval '1 day')->>'memory_id')::uuid;
+    SELECT recorded_at INTO STRICT created FROM mind.belief_events
+    WHERE memory_id = present_id AND event_type = 'created';
+    PERFORM pg_sleep(0.002);
+    result := mind.add_evidence(present_id, 'contradicts', '{"ref":"ops:1","trust":1}');
+    SELECT recorded_at INTO STRICT revised FROM mind.belief_events
+    WHERE id = (result->>'belief_event_id')::bigint;
+    PERFORM mind.add_evidence(present_id, 'contradicts', '{"ref":"ops:1","trust":1}');
+
+    ASSERT mind.as_of(created - interval '1 microsecond') = '[]'::jsonb,
+        'A backdated memory was not known before its first belief event';
+    ASSERT (mind.as_of(created)->0->>'confidence')::float = 0.6,
+        'Later evidence must not rewrite the initial snapshot';
+    ASSERT (mind.as_of(revised)->0->>'confidence')::float = 0.39,
+        'The revision must be included at its exact timestamp';
+
+    future_id := (mind.remember('Move to Oslo', p_title := 'Oslo',
+        p_valid_from := now() + interval '1 day')->>'memory_id')::uuid;
+    PERFORM mind.link('memory', present_id::text, 'CONTRADICTS', 'memory', future_id::text);
+    ASSERT (mind.recall('Oslo')->>'count')::int = 0, 'Future memories must not be recalled';
+    ASSERT (mind.recall('Oslo', NULL, '{"include_superseded":true}')->>'count')::int = 0,
+        'Historical recall must not include future memories';
+    ASSERT mind.recall('Dublin')->'results'->0->'contradictions' = '[]'::jsonb,
+        'A future contradiction must not appear in recall metadata';
+    ASSERT (SELECT reinforcement_count FROM mind.memories WHERE id = future_id) = 0,
+        'Recalling a future memory must not reinforce it';
+    ASSERT jsonb_array_length(mind.subgraph(ARRAY[present_id])->'nodes') = 1,
+        'Graph expansion must respect validity';
+    ASSERT mind.find_conflicts() = '[]'::jsonb AND NOT EXISTS (SELECT FROM mind.open_conflicts),
+        'Future conflicts must remain hidden';
+    ASSERT (SELECT count(*) FROM mind.active_memories) = 1
+        AND (mind.stats()->>'active_memories')::int = 1, 'Active counts must agree';
+    ASSERT jsonb_array_length(mind.as_of(now() + interval '1 day')) = 2,
+        'A scheduled memory becomes visible exactly at valid_from';
+    RAISE NOTICE 'QuixiMind temporal recall and confidence snapshots PASSED!';
 END;
 $$;
 
