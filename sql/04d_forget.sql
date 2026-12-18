@@ -43,6 +43,7 @@ DECLARE
     own text := mind.current_owner();
     targets uuid[];
     locations text[];
+    proposals uuid[];
     reminders uuid[];
     jobs bigint[];
     desk uuid[];
@@ -59,7 +60,7 @@ BEGIN
     selector := CASE kind_arg WHEN 'root' THEN 'ingest_root' WHEN 'session' THEN 'session_id'
                   WHEN 'participant' THEN 'participant_id' ELSE 'uri' END;
     IF confirmation IS NOT NULL THEN
-        LOCK TABLE mind.sources,mind.source_chunks,mind.memories,mind.origins,mind.intents,
+        LOCK TABLE mind.memory_proposals,mind.sources,mind.source_chunks,mind.memories,mind.origins,mind.intents,
           mind.operations,mind.memory_sources,mind.edges,mind.desk_items,mind.embedding_queue,mind.belief_events IN SHARE ROW EXCLUSIVE MODE;
     END IF;
     WITH RECURSIVE
@@ -92,6 +93,10 @@ BEGIN
     )
     SELECT coalesce(array_agg(id ORDER BY id),'{}'),coalesce(array_agg(uri) FILTER(WHERE uri IS NOT NULL),'{}'),
       string_agg(id::text||version,',' ORDER BY id) INTO targets,locations,versions FROM nodes JOIN closure USING(id);
+    SELECT coalesce(array_agg(id ORDER BY id),'{}') INTO proposals FROM mind.memory_proposals
+      WHERE tenant_id=tenant AND owner_id IS NOT DISTINCT FROM own AND namespace=ns AND
+        (dependencies && targets OR result_ids && targets OR (kind_arg='session' AND session_id=val)
+         OR (kind_arg='participant' AND participant_id=val));
     SELECT coalesce(array_agg(id ORDER BY id),'{}') INTO reminders FROM mind.intents
       WHERE tenant_id=tenant AND namespace=ns AND owner_id IS NOT DISTINCT FROM own
        AND (memory_id=ANY(targets) OR (kind_arg='session' AND session_id=val));
@@ -107,15 +112,16 @@ BEGIN
           (memory_id IN (SELECT id FROM mind.memories WHERE namespace=ns)
           OR source_chunk_id IN (SELECT c.id FROM mind.source_chunks c JOIN mind.sources s ON c.source_id=s.id WHERE s.namespace=ns))));
     signature := mind._sha256_hex(jsonb_build_array(tenant,own,ns,kind_arg,val,versions,jobs,
+      (SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM mind.memory_proposals p WHERE id=ANY(proposals)),
       (SELECT jsonb_agg(to_jsonb(i)-'embedding' ORDER BY id) FROM mind.intents i WHERE id=ANY(reminders)),
       (SELECT jsonb_agg(to_jsonb(d)-'last_accessed_at' ORDER BY id) FROM mind.desk_items d WHERE id=ANY(desk)),
       (SELECT jsonb_agg(to_jsonb(e) ORDER BY id) FROM mind.edges e WHERE id=ANY(links)),
       (SELECT jsonb_agg(id ORDER BY id) FROM mind.belief_events WHERE memory_id=ANY(targets)))::text);
     preview := jsonb_build_object('count',cardinality(targets),'ids',targets,'fingerprint',signature,
-      'sources',cardinality(locations),'intents',cardinality(reminders),'intent_ids',reminders,
+      'proposal_ids',proposals,'sources',cardinality(locations),'intents',cardinality(reminders),'intent_ids',reminders,
       'jobs',cardinality(jobs),'job_ids',jobs,'desk_ids',desk,'edge_ids',links);
     IF confirmation IS NULL THEN RETURN preview; END IF;
-    IF confirmation<>signature OR cardinality(targets)+cardinality(desk)+cardinality(reminders)=0 THEN RAISE EXCEPTION 'empty or stale preview'; END IF;
+    IF confirmation<>signature OR cardinality(targets)+cardinality(desk)+cardinality(reminders)+cardinality(proposals)=0 THEN RAISE EXCEPTION 'empty or stale preview'; END IF;
     INSERT INTO mind.suppression(namespace,digest,receipt)
       VALUES(ns,mind._sha256_hex(jsonb_build_array(kind_arg,val)::text),signature) ON CONFLICT DO NOTHING;
     IF kind_arg='source' THEN
@@ -129,7 +135,8 @@ BEGIN
       (SELECT id FROM mind.memories WHERE tenant_id=tenant AND namespace=ns AND owner_id IS NOT DISTINCT FROM own);
     DELETE FROM mind.desk_items WHERE id=ANY(desk);
     DELETE FROM mind.operations WHERE tenant_id=tenant AND namespace=ns AND owner_id IS NOT DISTINCT FROM own
-      AND (ids && targets OR ids && reminders);
+      AND (ids && targets OR ids && reminders OR ids && proposals);
+    DELETE FROM mind.memory_proposals WHERE id=ANY(proposals);
     DELETE FROM mind.intents WHERE id=ANY(reminders);
     DELETE FROM mind.origins WHERE tenant_id=tenant AND child_id=ANY(targets);
     UPDATE mind.source_chunks SET metadata=metadata-'promoted_memory_id'

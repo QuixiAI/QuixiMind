@@ -12,7 +12,7 @@ const scope = {
   session_id: z.string().min(1).optional(),
 };
 const fact = z.object({
-  kind: z.enum(["fact", "decision", "preference", "commitment", "correction", "intent"]),
+  kind: z.enum(["fact", "decision", "preference", "commitment", "correction", "intent", "procedural"]),
   content: z.string().trim().min(1).max(2000),
   corrects: z.string().uuid().optional(),
   keywords: z.array(z.string().min(2).max(100)).max(20).optional(),
@@ -27,13 +27,18 @@ const fact = z.object({
     .max(12)
     .default([]),
 });
-const sqlActions = {profile:"profile_action"} as const;
+const sqlActions = {profile:"profile_action",memory:"memory_action"} as const;
 export const operations = {
+  memory:z.object({...scope,action:z.enum(["propose","pending","review","approve","reject"]),id:z.string().uuid().optional(),
+    changes:z.array(z.object({op:z.enum(["add","replace","remove"]),id:z.string().uuid().optional(),content:z.string().max(2000).optional(),
+      type:z.enum(["semantic","procedural","preference","goal"]).optional(),
+      evidence:z.array(z.union([z.object({memory_id:z.string().uuid()}),z.object({chunk_id:z.string().uuid()})])).max(12).optional()})).min(1).max(24).optional()}),
   profile:z.object({...scope,action:z.enum(["show","pin","unpin","refresh"]).default("show"),id:z.string().uuid().optional(),revision:z.string().optional(),ids:z.array(z.string().uuid()).optional()}),
   provider,
   flush: z.object({
     ...scope,
     session_id: z.string().min(1),
+    policy:z.enum(["trusted","always","manual"]).default("trusted"),
     flush_id: z.string().min(1),
     channel: z.string().optional(),
     participant_id: z.string().optional(),
@@ -162,7 +167,7 @@ export async function cli(action: keyof typeof operations | "roots" | "forget-or
   const verb = action === "intent" || Object.hasOwn(sqlActions,action) ? positionals.shift() : undefined;
   const args = {
     action: verb,
-    id: ["pin","unpin"].includes(verb ?? "") || verb === "cancel" || verb === "complete" ? positionals[0] : undefined,
+    id: ["pin","unpin","approve","reject","review"].includes(verb ?? "") || verb === "cancel" || verb === "complete" ? positionals[0] : undefined,
     message: verb === "create" ? positionals.join(" ") : undefined,
     channel: v.channel,
     turn_id: v["turn-id"],

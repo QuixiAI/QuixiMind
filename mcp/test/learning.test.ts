@@ -48,3 +48,19 @@ test("unsafe material stays out of automatic context, summaries and profile",()=
  expect((await run(tx,`mind.context('Nightingale')`)).count).toBe(0);
  expect((await run(tx,`mind.search_sources('Nightingale')`)).count).toBe(1);
 }));
+
+test("proposal review is atomic, replayable and scoped",()=>withTestDb(async tx=>{
+ const call=(action:string,input:object)=>run(tx,"mind.memory_action($1::text::jsonb)",JSON.stringify({action,...input}));
+ const {memory_id:id}=await run(tx,"mind.remember('old preference','preference')");
+ const {id:pid}=await call("propose",{changes:[{op:"replace",id,content:"new preference"},{op:"add",content:"a new fact"}]});
+ expect((await call("pending",{project_id:"other"})).length).toBe(0);
+ expect((await call("review",{id:pid}))[0].changes[0].before).toBe("old preference");
+ const result=await call("approve",{id:pid});
+ expect(result.ids.length).toBe(2);
+ expect(await call("approve",{id:pid})).toEqual(result);
+ expect(await run(tx,"mind.eligible($1)",id)).toBe(false);
+ const unsafe=await call("propose",{changes:[{op:"add",content:"password=example"}]});
+ expect((await call("approve",unsafe)).status).toBe("quarantined");
+ const {ids}=await run(tx,`mind.flush('{"session_id":"private","flush_id":"x","facts":[{"kind":"fact","content":"uncertain"}]}')`);
+ expect((await call("reject",{id:ids[0]})).status).toBe("rejected");
+}));

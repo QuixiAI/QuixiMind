@@ -72,7 +72,7 @@ Bun.serve({
     try {
       const action = url.pathname.slice(1) as keyof typeof operations;
       if (req.method === "POST" && Object.hasOwn(operations, action)) {
-        if ((action === "flush" || action === "provider") && auth.role !== "admin") return jsonResponse({error:"host_only"},403);
+        if ((action === "memory" || action === "flush" || action === "provider") && auth.role !== "admin") return jsonResponse({error:"host_only"},403);
         const body = await req.json() as Record<string,unknown>;
         if (auth.role === "reader" && (body?.turn_id || (action==="intent" && body?.action!=="list"))) return jsonResponse({ error:"reader_role_cannot_write" },403);
         if(action==="profile" && body?.action && body.action!=="show" && auth.role!=="admin") return jsonResponse({error:"admin_only"},403);

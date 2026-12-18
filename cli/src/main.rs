@@ -62,6 +62,7 @@ const EMBEDDED_SQL: &[(&str, &str)] = &[
     ("03c_diversity.sql", include_str!("../../sql/03c_diversity.sql")),
     ("04_functions_read.sql", include_str!("../../sql/04_functions_read.sql")),
     ("04b_context.sql", include_str!("../../sql/04b_context.sql")),
+    ("04bb_proposals.sql", include_str!("../../sql/04bb_proposals.sql")),
     ("04c_capture.sql", include_str!("../../sql/04c_capture.sql")),
     ("04d_forget.sql", include_str!("../../sql/04d_forget.sql")),
     ("04e_profile.sql", include_str!("../../sql/04e_profile.sql")),
@@ -125,6 +126,11 @@ enum Commands {
     },
     /// Show, pin, unpin or refresh core memory
     Profile {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Manage memory proposals, reviews and diagnostics
+    Memory {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -399,6 +405,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Context { args } => Some(("context", args.clone())),
         Commands::Roots { args } => Some(("roots", args.clone())),
         Commands::Profile { args } => Some(("profile", args.clone())),
+        Commands::Memory { args } => Some(("memory", args.clone())),
         Commands::Intent { args } => Some(("intent", args.clone())),
         Commands::ForgetOrigin { args } => Some(("forget-origin", args.clone())),
         Commands::Search { args } => Some(("search", args.clone())),
@@ -761,6 +768,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         | Commands::Context { .. }
         | Commands::Roots { .. }
         | Commands::Profile { .. }
+        | Commands::Memory { .. }
         | Commands::Intent { .. }
         | Commands::ForgetOrigin { .. }
         | Commands::Search { .. } => unreachable!(),

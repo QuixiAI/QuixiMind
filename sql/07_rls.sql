@@ -29,7 +29,7 @@ DECLARE
         'embedding_queue'
     ];
     v_owner_scoped_tables TEXT[] := ARRAY[
-        'profile_state', 'roots', 'origins', 'intents', 'operations', 'suppression',
+        'memory_proposals', 'profile_state', 'roots', 'origins', 'intents', 'operations', 'suppression',
         'sources',
         'source_chunks',
         'memories',
