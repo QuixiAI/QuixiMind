@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { openMindDb } from "../src/db.ts";
-import { chunkMarkdown, parseFrontmatter, parseTextSource } from "../src/ingest.ts";
+import { passageTitle, chunkMarkdown, parseFrontmatter, parseTextSource } from "../src/ingest.ts";
 import { documentText, embedTexts, loadEmbedConfig, toPgVectorLiteral } from "../src/embed.ts";
 
 const root = process.env.GBRAIN_ROOT || join(homedir(), "gbrain");
@@ -50,7 +50,7 @@ async function isolated(fn) {
 async function seed(tx, pages) {
   if (embed) {
     const chunks = pages.flatMap(p => p.chunks);
-    const docs = pages.flatMap(p => p.chunks.map(c => documentText(p.title, c.content, embed)));
+    const docs = pages.flatMap(p => p.chunks.map(c => documentText(passageTitle(p.title, c), c.content, embed)));
     const values = await vectors(docs, "search_document");
     chunks.forEach((chunk, i) => {
       chunk.embedding = values[i];

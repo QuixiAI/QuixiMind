@@ -53,21 +53,26 @@ export async function prepareImage(uri: string, bytes: Buffer, cfg: EmbedConfig 
   return { uri, mediaType, chunk, metadata: { byte_size: bytes.length, sha256 } };
 }
 
+export function imageContent(image: Awaited<ReturnType<typeof prepareImage>>) {
+  return `sha256:${image.metadata.sha256}\n${image.chunk.content}`;
+}
+
 export async function storeImage(
-  tx: QueryRunner, image: Awaited<ReturnType<typeof prepareImage>>, namespace: string, force = false
+  tx: QueryRunner, image: Awaited<ReturnType<typeof prepareImage>>, namespace: string, force = false,
+  sourceMetadata: Record<string, string> = {}
 ) {
   const { uri, chunk, mediaType, metadata } = image;
   const [row] = await tx.query<{
-    result: { unchanged: boolean; chunks_created: number; embeddings_backfilled?: number }
+    result: { source_id: string; unchanged: boolean; chunks_created: number; embeddings_backfilled?: number }
   }>(
     `SELECT mind.ingest_source_chunks(
        p_uri := $1, p_content := $2, p_chunks := $3::text::jsonb,
        p_title := $1, p_trust := 'verified_doc'::mind.trust_tier,
        p_namespace := $4, p_force := $5, p_source_kind := 'image',
-       p_mime_type := $6, p_media_metadata := $7::text::jsonb
+       p_mime_type := $6, p_media_metadata := $7::text::jsonb, p_metadata := $8::text::jsonb
      ) AS result`,
-    [uri, `sha256:${metadata.sha256}\n${chunk.content}`, JSON.stringify([chunk]),
-      namespace, force, mediaType, JSON.stringify(metadata)]
+    [uri, imageContent(image), JSON.stringify([chunk]),
+      namespace, force, mediaType, JSON.stringify(metadata), JSON.stringify(sourceMetadata)]
   );
   return row.result;
 }

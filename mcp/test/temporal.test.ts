@@ -31,6 +31,12 @@ test("MCP preserves namespaces, evidence and historical confidence", async () =>
   try {
     await client.connect(transport);
     const namespace = "deploy";
+    const doc = { namespace, uri: "guide.md", content: "# Operations\n## Region\nDublin" };
+    const imported = await call("ingest_source", doc);
+    expect(imported.chunks_created).toBe(1);
+    expect((await call("ingest_source", doc)).source_id).toBe(imported.source_id);
+    const match = await call("search_sources", { namespace, query: "Dublin", context_tokens: 0 });
+    expect(match.results[0].heading_path).toEqual(["Operations", "Region"]);
     const { memory_id } = await call("remember", {
       namespace, content: "Deploy to Dublin", source_ref: "ops:0", confidence: 0.6,
     });

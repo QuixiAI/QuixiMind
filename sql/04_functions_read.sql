@@ -76,28 +76,21 @@ END;
 $$;
 
 -- Hard-exclude URI prefix check
+CREATE OR REPLACE FUNCTION mind._excluded_prefixes()
+RETURNS TEXT[] LANGUAGE sql STABLE AS $$
+    SELECT ARRAY(
+        SELECT prefix FROM jsonb_array_elements_text(COALESCE((
+            SELECT value FROM mind.config
+            WHERE tenant_id = mind.current_tenant() AND key = 'search.exclude_prefixes'
+              AND jsonb_typeof(value) = 'array'
+        ), '[".raw/", "attachments/", "tmp/"]'::jsonb)) AS p(prefix)
+        WHERE prefix <> ''
+    );
+$$;
+
 CREATE OR REPLACE FUNCTION mind.is_source_excluded(p_uri TEXT)
-RETURNS BOOLEAN LANGUAGE plpgsql STABLE AS $$
-DECLARE
-    v_excl   JSONB;
-    v_prefix TEXT;
-BEGIN
-    SELECT value INTO v_excl
-    FROM mind.config
-    WHERE tenant_id = mind.current_tenant() AND key = 'search.exclude_prefixes';
-
-    IF v_excl IS NULL OR jsonb_typeof(v_excl) <> 'array' THEN
-        v_excl := '[".raw/", "attachments/", "tmp/"]'::jsonb;
-    END IF;
-
-    FOR v_prefix IN SELECT jsonb_array_elements_text(v_excl) LOOP
-        IF v_prefix <> '' AND left(COALESCE(p_uri, ''), length(v_prefix)) = v_prefix THEN
-            RETURN TRUE;
-        END IF;
-    END LOOP;
-
-    RETURN FALSE;
-END;
+RETURNS BOOLEAN LANGUAGE sql STABLE AS $$
+    SELECT COALESCE(p_uri, '') ^@ ANY(mind._excluded_prefixes());
 $$;
 
 -- A one-word alias should not match the first half of a different
@@ -569,12 +562,20 @@ CREATE OR REPLACE FUNCTION mind.search_sources(
     p_query_text           TEXT,
     p_query_embedding      vector DEFAULT NULL,
     p_opts                 JSONB DEFAULT '{}'::jsonb
-) RETURNS JSONB LANGUAGE plpgsql AS $$
+) RETURNS JSONB LANGUAGE plpgsql
+-- Plan for the current search so inactive graph, code and vector branches
+-- can be removed even after repeated calls on a pooled connection.
+SET plan_cache_mode = force_custom_plan AS $$
 DECLARE
     v_namespace   TEXT  := COALESCE(NULLIF(p_opts->>'namespace', ''), 'default');
     v_model TEXT := COALESCE(NULLIF(current_setting('mind.embedding_model', true), ''), NULLIF(p_opts->>'embedding_model', ''));
     v_scope       TEXT  := COALESCE(NULLIF(p_opts->>'scope', ''), 'all'); -- 'all' | 'private' | 'shared'
     v_limit       INT   := LEAST(100, GREATEST(1, COALESCE((p_opts->>'limit')::int, 10)));
+    v_pattern TEXT := CASE WHEN length(btrim(p_query_text)) >= 3 THEN '%' || btrim(p_query_text) || '%' END;
+    v_lookup TEXT;
+    v_terms tsquery;
+    v_excluded_prefixes TEXT[] := mind._excluded_prefixes();
+    v_context_tokens INT := LEAST(4096, GREATEST(0, COALESCE((p_opts->>'context_tokens')::int, 1024)));
     v_context BOOLEAN := COALESCE((p_opts->>'context')::boolean, false);
     v_local BOOLEAN := COALESCE((p_opts->>'local_rerank')::boolean, true);
     v_pool INT := CASE WHEN v_local OR v_context THEN LEAST(100, v_limit * 3) ELSE v_limit END;
@@ -634,6 +635,17 @@ BEGIN
         v_action := NULL;
     END IF;
     IF v_symbol IS NOT NULL THEN v_intent := 'code'; END IF;
+
+    -- For code references, a literal match for the entire question must
+    -- contain the symbol. Scan once for the broader pattern and recheck both
+    -- exact predicates below. Escaped queries can have different semantics.
+    IF v_action IN ('caller','reference','import') AND strpos(p_query_text, v_symbol) > 0
+       AND strpos(p_query_text, chr(92)) = 0 THEN
+        v_lookup := '%' || v_symbol || '%';
+    END IF;
+    IF btrim(p_query_text) <> '' THEN
+        v_terms := websearch_to_tsquery('english', p_query_text);
+    END IF;
     IF v_local AND NOT v_context AND v_anchors IS NULL AND v_symbol IS NULL
        AND p_query_embedding IS NULL THEN
         v_parts := mind._query_parts(p_query_text);
@@ -655,7 +667,7 @@ BEGIN
           AND (mind.current_owner() IS NULL OR s.owner_id IS NULL OR s.owner_id = mind.current_owner())
           AND s.deleted_at IS NULL
           AND (v_source_kind IS NULL OR s.source_kind = v_source_kind)
-          AND NOT mind.is_source_excluded(s.uri)
+          AND NOT (s.uri ^@ ANY(v_excluded_prefixes))
           AND mind.can_access_uri(s.uri)
           AND (
               v_scope = 'all'
@@ -725,38 +737,61 @@ BEGIN
         HAVING count(DISTINCT n.name) = cardinality(v_anchors)
            AND count(DISTINCT n.anchor_uri) >= cardinality(v_anchors)
     ),
-    -- Resolve outgoing calls only from visible bodies. Prefer actual calls
-    -- over imports and plain references, then cite the matching code chunk.
-    callees AS MATERIALIZED (
-        SELECT DISTINCT (m.names)[1] AS name, s.owner_id, c.language
-        FROM live_sources s
-        JOIN mind.source_chunks c ON c.source_id = s.id
-        CROSS JOIN LATERAL regexp_matches(mind._code_body(c.content), '\m([a-zA-Z_][a-zA-Z_0-9]{1,127})\s*\(', 'g') AS m(names)
-        WHERE v_action = 'callee' AND s.source_kind = 'code'
+    -- Find function bodies once via the tenant/symbol index, then resolve
+    -- outgoing calls only from bodies in visible sources.
+    callee_bodies AS MATERIALIZED (
+        SELECT c.source_id, c.language, c.content
+        FROM mind.source_chunks c
+        WHERE v_action = 'callee' AND c.tenant_id = mind.current_tenant()
           AND lower(c.symbol_name) = lower(v_symbol)
           AND (v_language IS NULL OR c.language = v_language)
           AND (v_modality IS NULL OR c.modality = v_modality)
+    ),
+    callees AS MATERIALIZED (
+        SELECT DISTINCT (m.names)[1] AS name, s.owner_id, c.language
+        FROM live_sources s
+        JOIN callee_bodies c ON c.source_id = s.id
+        CROSS JOIN LATERAL regexp_matches(mind._code_body(c.content), '\m([a-zA-Z_][a-zA-Z_0-9]{1,127})\s*\(', 'g') AS m(names)
+        WHERE s.source_kind = 'code'
           AND lower((m.names)[1]) <> lower(v_symbol)
           AND (m.names)[1] NOT IN ('if','for','while','switch','catch','return','function','match')
         ORDER BY 1, 2, 3 LIMIT 128
     ),
-    -- Keep the symbol and trigram predicates independent so the planner
-    -- can use either index before scanning for calls or looking up qualifiers.
+    -- Keep the text predicates together so the GIN indexes can be combined
+    -- before the join to live_sources. The symbol index leads with tenant_id.
+    text_candidates AS MATERIALIZED (
+        SELECT sc.tenant_id, sc.id, sc.source_id, sc.chunk_index, sc.content, sc.line_start, sc.line_end,
+               sc.language, sc.symbol_name, sc.symbol_kind, sc.modality, sc.search_vector
+        FROM mind.source_chunks sc
+        WHERE sc.chunk_index >= 0 AND v_terms IS NOT NULL
+          AND (v_language IS NULL OR sc.language = v_language)
+          AND (v_modality IS NULL OR sc.modality = v_modality)
+          AND (
+              sc.search_vector @@ v_terms
+              OR (v_parts IS NOT NULL AND sc.search_vector @@ ANY(v_parts))
+              OR sc.content ILIKE COALESCE(v_lookup, v_pattern)
+              OR (v_lookup IS NULL AND v_action IN ('caller','reference','import')
+                  AND sc.content ILIKE '%' || v_symbol || '%')
+              OR (sc.tenant_id = mind.current_tenant() AND sc.symbol_name IS NOT NULL
+                  AND lower(sc.symbol_name) = lower(btrim(p_query_text)))
+          )
+    ),
     code_candidates AS MATERIALIZED (
-        SELECT c.id, c.source_id, c.chunk_index, c.symbol_name, c.language, c.modality
+        SELECT c.id, c.source_id, c.chunk_index, c.symbol_name, c.language, c.modality, c.content
         FROM mind.source_chunks c
         WHERE v_action = 'definition' AND c.tenant_id = mind.current_tenant()
           AND lower(c.symbol_name) = lower(v_symbol)
         UNION ALL
-        SELECT c.id, c.source_id, c.chunk_index, c.symbol_name, c.language, c.modality
-        FROM mind.source_chunks c
+        SELECT c.id, c.source_id, c.chunk_index, c.symbol_name, c.language, c.modality, c.content
+        FROM text_candidates c
         WHERE v_action IN ('caller','reference','import') AND c.tenant_id = mind.current_tenant()
           AND c.content ILIKE '%' || replace(v_symbol, '_', '\_') || '%'
           AND lower(c.symbol_name) IS DISTINCT FROM lower(v_symbol)
         UNION ALL
-        SELECT c.id, c.source_id, c.chunk_index, c.symbol_name, c.language, c.modality
+        SELECT c.id, c.source_id, c.chunk_index, c.symbol_name, c.language, c.modality, c.content
         FROM callees d JOIN mind.source_chunks c
-          ON c.symbol_name = d.name AND c.language IS NOT DISTINCT FROM d.language
+          ON lower(c.symbol_name) = lower(d.name) AND c.symbol_name = d.name
+          AND c.language IS NOT DISTINCT FROM d.language
           AND c.owner_id IS NOT DISTINCT FROM d.owner_id
         WHERE v_action = 'callee' AND c.tenant_id = mind.current_tenant()
     ),
@@ -772,18 +807,18 @@ BEGIN
             CASE
                 WHEN v_action = 'callee' THEN 'code_dependency'
                 WHEN v_action = 'definition' AND lower(c.symbol_name) = lower(v_symbol) THEN 'code_definition'
-                WHEN v_action = 'import' AND mind._code_body(body.content) ~* ('\m(import|from|require|use)\M[^\n]*\m' || v_symbol || '\M') THEN 'code_dependency'
-                WHEN v_action IN ('caller','reference') AND mind._code_body(body.content) ~* ('\m' || v_symbol || '\s*\(') THEN 'code_call'
-                WHEN v_action = 'reference' AND mind._code_body(body.content) ~* ('\m' || v_symbol || '\M') THEN 'code_reference'
+                WHEN v_action = 'import' AND mind._code_body(c.content) ~* ('\m(import|from|require|use)\M[^\n]*\m' || v_symbol || '\M') THEN 'code_dependency'
+                WHEN v_action IN ('caller','reference') AND mind._code_body(c.content) ~* ('\m' || v_symbol || '\s*\(') THEN 'code_call'
+                WHEN v_action = 'reference' AND mind._code_body(c.content) ~* ('\m' || v_symbol || '\M') THEN 'code_reference'
             END AS kind
-        FROM code_candidates c JOIN live_sources s ON s.id = c.source_id
-        JOIN mind.source_chunks body ON body.id = c.id
+        FROM code_candidates c
         LEFT JOIN qualifiers q ON q.source_id = c.source_id AND q.language = c.language
-        WHERE s.source_kind = 'code'
-          AND (v_language IS NULL OR c.language = v_language)
+        WHERE (v_language IS NULL OR c.language = v_language)
           AND (v_modality IS NULL OR c.modality = v_modality)
           AND (v_qualifier IS NULL OR q.first_chunk <= c.chunk_index)
     ),
+    -- Reduce to one match per source before joining the visible code sources
+    -- in fused. No global limit is applied until visibility has been checked.
     code_arm AS (
         SELECT DISTINCT ON (source_id) source_id, id, kind
         FROM code_matches WHERE kind IS NOT NULL
@@ -816,36 +851,23 @@ BEGIN
             ls.uri, ls.owner_id,
             strpos(lower(ls.title), lower(btrim(p_query_text))) > 0 AS title_match,
             GREATEST(
-                CASE WHEN sc.search_vector @@ websearch_to_tsquery('english', p_query_text)
-                     THEN ts_rank_cd(sc.search_vector, websearch_to_tsquery('english', p_query_text))
+                CASE WHEN sc.search_vector @@ v_terms
+                     THEN ts_rank_cd(sc.search_vector, v_terms)
                      ELSE 0.0 END,
-                CASE WHEN length(btrim(p_query_text)) >= 3 AND sc.content ILIKE '%' || btrim(p_query_text) || '%'
+                CASE WHEN sc.content ILIKE v_pattern
                      THEN 0.05 + word_similarity(btrim(p_query_text), sc.content) * 0.1
                      ELSE 0.0 END,
                 CASE WHEN sc.symbol_name IS NOT NULL AND lower(sc.symbol_name) = lower(btrim(p_query_text))
                      THEN 2.0 ELSE 0.0 END
             ) AS fts_score
-        FROM mind.source_chunks sc
+        FROM text_candidates sc
         JOIN live_sources ls ON ls.id = sc.source_id
-        WHERE btrim(COALESCE(p_query_text, '')) <> ''
-          AND (v_language IS NULL OR sc.language = v_language)
-          AND (v_modality IS NULL OR sc.modality = v_modality)
-          AND (
-              sc.search_vector @@ websearch_to_tsquery('english', p_query_text)
-              OR (v_parts IS NOT NULL AND sc.search_vector @@ ANY(v_parts))
-              OR (length(btrim(p_query_text)) >= 3 AND sc.content ILIKE '%' || btrim(p_query_text) || '%')
-              OR (sc.symbol_name IS NOT NULL AND lower(sc.symbol_name) = lower(btrim(p_query_text)))
-          )
-        ORDER BY sc.source_id, GREATEST(
-            CASE WHEN sc.search_vector @@ websearch_to_tsquery('english', p_query_text)
-                 THEN ts_rank_cd(sc.search_vector, websearch_to_tsquery('english', p_query_text))
-                 ELSE 0.0 END,
-            CASE WHEN length(btrim(p_query_text)) >= 3 AND sc.content ILIKE '%' || btrim(p_query_text) || '%'
-                 THEN 0.05 + word_similarity(btrim(p_query_text), sc.content) * 0.1
-                 ELSE 0.0 END,
-            CASE WHEN sc.symbol_name IS NOT NULL AND lower(sc.symbol_name) = lower(btrim(p_query_text))
-                 THEN 2.0 ELSE 0.0 END
-        ) DESC, sc.chunk_index
+        WHERE sc.tenant_id = mind.current_tenant()
+          AND (v_action IS NULL OR v_action NOT IN ('caller','reference','import')
+               OR sc.search_vector @@ v_terms
+               OR sc.content ILIKE v_pattern
+               OR lower(sc.symbol_name) = lower(btrim(p_query_text)))
+        ORDER BY sc.source_id, fts_score DESC, sc.chunk_index
     ),
     fts_arm AS (
         -- A random source UUID must not decide which tied page wins RRF.
@@ -880,7 +902,7 @@ BEGIN
         FROM live_sources ls
         WHERE btrim(COALESCE(p_query_text, '')) <> ''
           AND (
-              (NOT v_context AND lower(p_query_text) = ANY(SELECT lower(a) FROM unnest(ls.aliases) a))
+              (NOT v_context AND cardinality(ls.aliases) > 0 AND lower(p_query_text) = ANY(SELECT lower(a) FROM unnest(ls.aliases) a))
               OR lower(ls.title) = lower(p_query_text)
               OR lower(ls.uri) = lower(p_query_text)
               OR (v_context AND mind._mentions(p_query_text, ls.title,
@@ -934,19 +956,19 @@ BEGIN
         LEFT JOIN vec_arm  v  ON v.source_id  = ls.id
         LEFT JOIN fts_arm  f  ON f.source_id  = ls.id
         LEFT JOIN name_arm n  ON n.source_id  = ls.id
-        LEFT JOIN code_arm ca ON ca.source_id = ls.id
+        LEFT JOIN code_arm ca ON ca.source_id = ls.id AND ls.source_kind = 'code'
         LEFT JOIN mind.source_chunks cc ON cc.id = ca.id
         LEFT JOIN graph_arm g ON g.source_id = ls.id
         LEFT JOIN LATERAL (
             SELECT id, chunk_index, content, line_start, line_end, language, symbol_name, symbol_kind, modality
             FROM mind.source_chunks
-            WHERE source_id = ls.id
+            WHERE source_id = ls.id AND chunk_index >= 0
+              AND v.chunk_id IS NULL AND f.chunk_id IS NULL AND (n.source_id IS NOT NULL OR g.source_id IS NOT NULL)
               AND (v_language IS NULL OR language = v_language)
               AND (v_modality IS NULL OR modality = v_modality)
             ORDER BY chunk_index ASC
             LIMIT 1
-        ) first_c ON (v.chunk_id IS NULL AND f.chunk_id IS NULL
-                      AND (n.source_id IS NOT NULL OR g.source_id IS NOT NULL))
+        ) first_c ON true
         WHERE (NOT COALESCE(p_opts ? 'relation_path',false) OR g.source_id IS NOT NULL)
           AND (NOT v_context OR NOT COALESCE((p_opts->'seen_uris') ? ls.uri, false))
           AND (ca.id IS NOT NULL OR v.source_id IS NOT NULL OR f.source_id IS NOT NULL
@@ -981,6 +1003,35 @@ BEGIN
     INTO v_results
     FROM fused;
     v_results := mind._rank_hits(p_query_text, v_results, p_opts, v_limit);
+    -- Expand only final hits. Preserve the winning passage, ordering and citations.
+    -- Budget just the two adjacent passages, estimated at three characters/token.
+    SELECT COALESCE(jsonb_agg(hit || jsonb_build_object(
+        'heading_path', COALESCE(c.heading_path, '{}'),
+        'depth', COALESCE(c.depth, 0),
+        'parent_chunk_id', c.parent_chunk_id,
+        'context_chunks', COALESCE(neighbors.items, '[]'::jsonb)
+    ) ORDER BY ord), '[]'::jsonb)
+    INTO v_results
+    FROM jsonb_array_elements(v_results) WITH ORDINALITY AS h(hit, ord)
+    LEFT JOIN mind.source_chunks c ON c.id = (hit->>'chunk_id')::uuid
+    LEFT JOIN LATERAL (
+        SELECT jsonb_agg(jsonb_build_object(
+            'chunk_id', n.id, 'chunk_index', n.chunk_index,
+            'line_start', n.line_start, 'line_end', n.line_end, 'snippet', n.content
+        ) ORDER BY n.chunk_index) AS items
+        FROM (
+            SELECT sc.id, sc.chunk_index, sc.line_start, sc.line_end, sc.content,
+                   sum((length(sc.content) + 2) / 3) OVER (
+                ORDER BY length(sc.content), sc.chunk_index
+            ) AS tokens
+            FROM mind.source_chunks sc
+            WHERE v_context_tokens > 0 AND c.modality = 'text'
+              AND hit->>'source_kind' <> 'conversation'
+              AND sc.source_id = c.source_id AND sc.modality = 'text'
+              AND sc.parent_chunk_id IS NOT DISTINCT FROM c.parent_chunk_id
+              AND sc.chunk_index >= 0 AND sc.chunk_index IN (c.chunk_index - 1, c.chunk_index + 1)
+        ) n WHERE n.tokens <= v_context_tokens
+    ) neighbors ON true;
 
     RETURN jsonb_build_object(
         'query', p_query_text,
@@ -1013,6 +1064,9 @@ CREATE OR REPLACE FUNCTION mind.find_symbol(
         'symbol_kind', sc.symbol_kind,
         'line_start', sc.line_start,
         'line_end', sc.line_end,
+        'heading_path', sc.heading_path,
+        'parent_chunk_id', sc.parent_chunk_id,
+        'depth', sc.depth,
         'snippet', sc.content
     ) ORDER BY (lower(sc.symbol_name) = lower(p_symbol)) DESC, s.uri ASC, sc.line_start ASC), '[]'::jsonb)
     FROM (
@@ -1266,7 +1320,7 @@ RETURNS JSONB LANGUAGE sql STABLE AS $$
         'namespace', p_namespace,
         'schema_version', COALESCE((SELECT value #>> '{}' FROM mind.config WHERE tenant_id = mind.current_tenant() AND key = 'schema.version'), '0.3.0'),
         'sources', (SELECT count(*) FROM mind.sources WHERE namespace = p_namespace AND deleted_at IS NULL),
-        'source_chunks', (SELECT count(*) FROM mind.source_chunks sc JOIN mind.sources s ON s.id = sc.source_id WHERE s.namespace = p_namespace AND s.deleted_at IS NULL),
+        'source_chunks', (SELECT count(*) FROM mind.source_chunks sc JOIN mind.sources s ON s.id = sc.source_id WHERE s.namespace = p_namespace AND s.deleted_at IS NULL AND sc.chunk_index >= 0),
         'active_memories', (SELECT count(*) FROM mind.memories WHERE namespace = p_namespace AND status = 'active'
                             AND deleted_at IS NULL AND valid_from <= now() AND (valid_until IS NULL OR valid_until > now())),
         'superseded_memories', (SELECT count(*) FROM mind.memories WHERE namespace = p_namespace AND status = 'superseded' AND deleted_at IS NULL),

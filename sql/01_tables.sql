@@ -102,6 +102,24 @@ CREATE TABLE IF NOT EXISTS mind.source_chunks (
     FOREIGN KEY (tenant_id, source_id) REFERENCES mind.sources(tenant_id, id) ON DELETE CASCADE
 );
 
+-- Existing installations have only leaves (chunk_index >= 0).
+ALTER TABLE mind.source_chunks
+    ADD COLUMN IF NOT EXISTS parent_chunk_id UUID,
+    ADD COLUMN IF NOT EXISTS depth INT NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS heading_path TEXT[] NOT NULL DEFAULT '{}';
+
+-- A parent must belong to the same source, including for direct SQL writers.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_source_chunks_source_id_id ON mind.source_chunks (source_id, id);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid = 'mind.source_chunks'::regclass
+                   AND conname = 'source_chunks_parent_fk') THEN
+        ALTER TABLE mind.source_chunks ADD CONSTRAINT source_chunks_parent_fk
+            FOREIGN KEY (source_id, parent_chunk_id) REFERENCES mind.source_chunks (source_id, id);
+    END IF;
+END;
+$$;
+
 -- ----------------------------------------------------------------------------
 -- Layer 2: Typed Cognitive Memories (Bitemporal, Calibrated, Compression-Native)
 -- ----------------------------------------------------------------------------

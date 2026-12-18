@@ -1,3 +1,4 @@
+import { indexText, parseTextSource } from "./ingest.js";
 import { prepareImage, storeImage, decodeImage, imageQuery } from "./images.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -56,7 +57,7 @@ const trustTierEnum = z.enum([
 
 server.tool(
   "ingest_source",
-  "Store a verbatim source document in Layer 1, split into citable chunks, and enqueue embeddings.",
+  "Store a verbatim source document in Layer 1, split into citable chunks, and embed passages inline when enabled.",
   {
     uri: z.string().min(1),
     content: z.string().min(1),
@@ -68,17 +69,11 @@ server.tool(
     tenant_id: z.string().default(DEFAULT_TENANT),
   },
   async ({ uri, content, title, trust, aliases, owner_id, namespace, tenant_id }) => {
-    const effectiveOwner = owner_id === undefined ? DEFAULT_OWNER : owner_id;
-    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
-      const [row] = await tx.query<{ result: unknown }>(
-        `SELECT mind.ingest_source(
-           p_uri := $1, p_content := $2, p_title := $3,
-           p_trust := $4::mind.trust_tier, p_namespace := $5, p_aliases := $6
-         ) AS result`,
-        [uri, content, title, trust, namespace, aliases]
-      );
-      return row.result;
-    }, effectiveOwner);
+    const page = parseTextSource(uri, content);
+    if (title) page.title = title;
+    page.aliases = [...new Set([...aliases, ...page.aliases])];
+    const result = await indexText(fn => withOwner(tenant_id, owner_id, fn), page,
+      namespace, embedCfg.url ? embedCfg : null, { trust });
     return jsonText(result);
   }
 );
@@ -115,6 +110,7 @@ server.tool(
     image_base64: imageInput.optional(),
     limit: z.number().int().min(1).max(50).default(10),
     ...rankOptions,
+    context_tokens: z.number().int().min(0).max(4096).default(1024).describe("Approximate token budget per hit for adjacent passages in the same section."),
     seen_uris: z.array(z.string()).max(200).optional(),
     relation_path: z.array(z.string().regex(/^[+-][a-zA-Z][a-zA-Z0-9_]{0,63}$/)).min(1).max(3).optional()
       .describe("Use query as a starting name. Follow +RELATION forward or -RELATION backward, e.g. -FOUNDED then +WORKS_AT."),

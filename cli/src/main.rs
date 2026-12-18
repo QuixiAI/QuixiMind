@@ -149,6 +149,9 @@ enum Commands {
         /// Use the original fusion order without local rescoring
         #[arg(long)]
         no_local_rerank: bool,
+        /// Estimated token budget for neighboring passages per hit (zero disables)
+        #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(u16).range(0..=4096))]
+        context_tokens: u16,
         /// Follow a directed relationship from the query name (repeat up to three times)
         #[arg(long, allow_hyphen_values = true)]
         step: Vec<String>,
@@ -468,6 +471,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::SearchSources {
             context,
+            context_tokens,
             no_local_rerank,
             step,
             seen_uri,
@@ -483,6 +487,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "context": context,
                 "local_rerank": !no_local_rerank,
                 "seen_uris": seen_uri,
+                "context_tokens": context_tokens,
                 "namespace": namespace,
                 "language": language,
                 "source_kind": source_kind,

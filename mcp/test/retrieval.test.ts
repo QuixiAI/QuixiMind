@@ -79,6 +79,22 @@ test("an inline embedding pass backfills matching queued chunks without replacin
   });
 }, 30000);
 
+test("replacing a source retires only its own queued passages", async () => {
+  await withTestDb(async tx => {
+    await tx.query("SELECT mind.ingest_source('keep', 'Unchanged')");
+    await tx.query("SELECT mind.ingest_source('replace', 'Original')");
+    const replace = (body: string) => tx.query(
+      "SELECT mind.ingest_source_chunks('replace', $1, $2::text::jsonb)",
+      [body, JSON.stringify([{ content: body, heading_path: ["Notes"] }])]);
+    await replace("Second");
+    await replace("Third");
+    const jobs = () => tx.query("SELECT content FROM mind.embedding_queue ORDER BY content");
+    expect(await jobs()).toEqual([{ content: "Third" }, { content: "Unchanged" }]);
+    await tx.query("SELECT mind.ingest_source('replace', 'Fourth')");
+    expect(await jobs()).toEqual([{ content: "Fourth" }, { content: "Unchanged" }]);
+  });
+});
+
 test("typed links outrank vector distractors and stay within the owner's graph", async () => {
   await withTestDb(async tx => {
     const vec = toPgVectorLiteral(Array(768).fill(0.01));
@@ -263,6 +279,35 @@ test("code search distinguishes a definition, a caller, its dependencies and com
   });
 }, 30000);
 
+test("shared keyword and symbol search keeps visibility, exact calls and lexical fallback", async () => {
+  await withTestDb(async tx => {
+    async function add(uri: string, content: string) {
+      const page = parseTextSource(uri, content);
+      await tx.query("SELECT mind.ingest_source_chunks($1,$2,$3::text::jsonb,p_source_kind := $4)",
+        [uri, content, JSON.stringify(page.chunks), page.kind]);
+    }
+    await add("lib.ts", "function send_mail() {}");
+    await add("driver.ts", "function notify() { send_mail(); }");
+    await add("other.ts", "function wrong() { sendXmail(); }");
+    await add("notes.md", "send_mail() is a library function.");
+    await add("faq.md", "Who calls send_mail?");
+    await add("tmp/hidden.ts", "function hidden() { send_mail(); }");
+    await tx.query("SELECT mind.set_owner('agent-a', true)");
+    await add("private.ts", "function privateNotify() { send_mail(); }");
+    await tx.query("SELECT mind.set_owner('agent-b', true)");
+
+    const hits = await search(tx, "Who calls send_mail?");
+    expect(hits.map(h => h.uri)).toEqual(["driver.ts", "faq.md"]);
+    expect(hits[0].evidence_kind).toBe("code_call");
+    expect((await search(tx, "Who calls `send_mail`?"))[0].uri).toBe("driver.ts");
+    expect(await search(tx, "What does hidden call?")).toEqual([]);
+    await tx.query(`SELECT mind.set_config('search.exclude_prefixes', '["driver", "", null]')`);
+    const visible = await search(tx, "Who calls send_mail?");
+    expect(visible.map(h => h.uri)).toEqual(["tmp/hidden.ts", "faq.md"]);
+    expect((await search(tx, "What does hidden call?"))[0].uri).toBe("lib.ts");
+  });
+}, 30000);
+
 test("images share text vectors, preserve captions and reject the wrong startup profile", async () => {
   const bytes = Buffer.from("P6\n1 1\n255\nabc");
   const data = bytes.toString("base64");
@@ -320,3 +365,50 @@ test("images share text vectors, preserve captions and reject the wrong startup 
     server.stop(true);
   }
 }, 30000);
+
+test("section paths survive fences, repeated headings, code scopes and long Unicode lines", () => {
+  const page = parseTextSource("guide.md", [
+    "---", "title: Reference", "---", "# Settings", "### Account", "~~~", "# Example", "~~~",
+    "### Account", "😀".repeat(1600), "## Other", "Done",
+  ].join("\n"));
+  expect(page.chunks[0]).toMatchObject({ heading_path: ["Settings", "Account"], heading_lines: [4, 5],
+    line_start: 4, line_end: 8 });
+  expect(page.chunks[1].heading_lines).toEqual([4, 9]);
+  expect(page.chunks.at(-1)?.heading_path).toEqual(["Settings", "Other"]);
+  expect(page.chunks.every(c => c.content.length <= 1500)).toBe(true);
+  expect(page.chunks.map(c => c.content).join("")).toContain("😀".repeat(1600));
+  const code = parseTextSource("auth.ts", "class Auth {\n  login() {\n    return 1;\n  }\n}\nfunction logout() {}");
+  expect(code.chunks.map(c => c.heading_path)).toEqual([["Auth"], ["Auth", "login"], ["logout"]]);
+});
+
+test("only leaves enter search and the queue, with bounded context inside the matching section", async () => {
+  await withTestDb(async tx => {
+    const page = parseTextSource("auth.md", [
+      "# Guide", "## Login", "Intro " + "a".repeat(820), "", "needle " + "b".repeat(820),
+      "", "The next passage.", "## Login", "Unrelated duplicate section.",
+    ].join("\n"));
+    await tx.query("SELECT mind.ingest_source_chunks($1,$2,$3::text::jsonb,$4)",
+      [page.uri, page.content, JSON.stringify(page.chunks), page.title]);
+    const jobs = await tx.query(
+      `SELECT q.title, c.depth FROM mind.embedding_queue q JOIN mind.source_chunks c ON c.id=q.target_id`);
+    expect(jobs).toEqual(Array(4).fill({ title: "Guide > Login", depth: 2 }));
+    const sections = await tx.query(
+      `SELECT c.line_start, p.content, c.embedding_status FROM mind.source_chunks c
+       JOIN mind.source_chunks p ON p.id=c.parent_chunk_id WHERE c.chunk_index < 0 ORDER BY c.line_start`);
+    expect(sections).toEqual([2, 8].map(line_start => ({ line_start, content: "Guide", embedding_status: "skipped" })));
+    const hit = async (query: string, tokens: number) => {
+      const [row] = await tx.query<{ result: any }>(
+        `SELECT mind.search_sources($1,NULL,jsonb_build_object('context_tokens',$2::int))->'results'->0 AS result`,
+        [query, tokens]);
+      return row.result;
+    };
+    const result = await hit("needle", 1024);
+    expect(result).toMatchObject({ depth: 2, heading_path: ["Guide", "Login"], chunk_index: 1,
+      line_start: 5, line_end: 5, snippet: page.chunks[1].content });
+    expect(result.context_chunks.map((c: { line_start: number }) => c.line_start)).toEqual([1, 7]);
+    expect((await hit("needle", 6)).context_chunks).toHaveLength(1);
+    expect((await hit("needle", 0)).context_chunks).toEqual([]);
+    expect((await hit("duplicate", 1024)).context_chunks).toEqual([]);
+    expect((await hit("Login", 1024)).chunk_index).toBeGreaterThanOrEqual(0);
+  });
+});

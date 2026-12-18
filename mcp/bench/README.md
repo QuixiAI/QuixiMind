@@ -4,6 +4,26 @@ The two engines ran locally on the same machine with Bun. QuixiMind used PGlite 
 
 These tests measure retrieval without an LLM reader or judge. The memory tests count a question as an **all** hit when every required session appears in the first five results. An **any** hit needs at least one required session. GBrain ranks chunks and deduplicates the first five. QuixiMind returns up to five distinct sources, one per session.
 
+## Hierarchical ingestion and search performance
+
+The code suite used 4,983 GBrain files and 30 keyless queries. Hierarchical ingestion produced 91,162 passages. It also changed passage boundaries, so the comparison with v0.3.0 measures the combined changes.
+
+| PGlite code retrieval | v0.3.0 | Hierarchical | Optimized hierarchical |
+| --- | ---: | ---: | ---: |
+| Questions meeting the recall threshold @ 5 | 8/30 | 10/30 | 10/30 |
+| Mean precision @ 5 | 19.1% | 21.2% | 21.2% |
+
+Each engine returned the same ordered top-five files before and after the SQL optimization on every question. Timings below cover the 30 search calls and exclude ingestion.
+
+| Keyless search | Before | After | Median before | Median after |
+| --- | ---: | ---: | ---: | ---: |
+| PGlite | 34.01 s | 2.05 s | 499 ms | 44 ms |
+| PostgreSQL 16 | 32.32 s | 16.84 s | 990 ms | 560 ms |
+
+PGlite used the standard in-memory benchmark. The PostgreSQL comparison ran the same queries with the app role on a preloaded pgvector database with row-level security and query profiling enabled. A separate standard run on a fresh PostgreSQL import finished the searches in 20.12 seconds with the same rankings. Compare within each row. Different database settings and concurrent work can affect timings.
+
+On PGlite, EmbeddingGemma 2 retained 38/38 first-place relational hits and all required sessions in the top five for 5/5 mini and 10/10 nightly questions. Those small fixtures do not measure the usefulness of neighboring passages.
+
 ## After relevance gating, local reranking, multi-hop and code search
 
 All full QuixiMind runs below used the local SQL ranker. To isolate the retrieval changes, the full hybrid runs kept the prior 300M Q4 model and its legacy prompts. GBrain numbers come from the earlier keyless run on the same fixtures. The hybrid column has no corresponding GBrain hybrid run.

@@ -55,9 +55,21 @@ Walks files, parses YAML frontmatter (`title`, `aliases`, `tags`), chunks by Mar
 ```bash
 bun run ingest /path/to/notes --tenant default --namespace wiki
 bun run ingest /path/to/notes --tenant default --namespace wiki --no-embed  # metadata and lexical search
+bun run ingest /path/to/notes --tenant default --namespace wiki --sync
+bun run search "session duration" --namespace wiki --context-tokens 512
 ```
 
-Rerunning the same import with embedding enabled fills missing vectors and updates vectors from a different model on matching, unchanged chunks and reports `embeddings_backfilled`. This preserves chunk IDs and skips jobs a worker has already claimed. Use `--force` only if you want to replace existing chunks, for example after changing the chunker. Explicit `--embed` requires an enabled endpoint. For inputs above the local model's token limit, the client splits the input and pools the vectors while keeping the original chunk and its line spans.
+**Hierarchy.** The folder importer and MCP `ingest_source` share a parser. Markdown supports up to six levels of `#` headings outside fenced code. Code uses detected symbols and indentation, so unusual formatting can produce incomplete paths. Long passages split near blank lines or at about 1,500 characters. Exact line numbers refer to the source before frontmatter removal. Only passages receive embeddings. The inline embedder and the queue worker both include the document title and section path. MCP queues text when the model is unavailable.
+
+Search returns the winning passage in `snippet`. Its `heading_path` lists section or symbol names from outermost to innermost. `context_chunks` contains the previous and next passages where available, restricted to the same source and parent. Each has its own snippet, ID, index and line range. The extra text budget defaults to 1,024 estimated tokens per hit (three characters per token, range 0–4,096). Only whole neighbors that fit are returned. Set `context_tokens` in MCP or SQL search options, or in the HTTP query string. Zero disables expansion. The separate `context` flag still controls relevance filtering.
+
+**Incremental imports.** The first folder normally keeps relative URIs. Additional roots in the same tenant, owner and namespace receive a stable `@<hash>/` prefix derived from the canonical directory path. A single file uses its containing folder as root. Reuse the same root for updates. Moving a directory creates a different collection. The importer respects `.gitignore` files within the scanned tree. It reconciles the outgoing links it created, leaving manual links intact. `--sync` requires a directory and runs only after successful processing. It soft-deletes missing, ignored and empty sources from that root. A later import can restore them.
+
+If the content, parser version and model are current, the importer skips embedding. An edited document can reuse vectors with unchanged title, path, text and model. Replacing the document rebuilds its chunk IDs. Running with `--embed` after `--no-embed` fills missing vectors on unchanged chunks, preserving IDs and skipping jobs already claimed by a worker. The summary reports `embeddings_backfilled`. Explicit `--embed` requires an enabled endpoint.
+
+**Upgrades.** PGlite updates its schema on open. For PostgreSQL run `qm init-db` first. Existing flat documents stay searchable. For a pre-hierarchy folder, use `--force` on the first reimport of the original root to adopt its untracked relative URIs and rebuild chunks. This can overwrite matching untracked documents, so use a fresh namespace for mixed collections. Without `--force` a conflicting untracked URI causes a new prefixed import. Legacy links lack importer attribution and are preserved.
+
+SQL clients using `mind.ingest_source_chunks` can pass `heading_path` and parallel 1-based `heading_lines` arrays with each passage in document order. Section nodes have negative `chunk_index` values. Use `chunk_index >= 0` for passage counts and citations. The basic `mind.ingest_source` SQL function retains its flat paragraph format.
 
 ### Image search
 

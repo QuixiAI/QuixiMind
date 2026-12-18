@@ -113,6 +113,10 @@ Bun.serve({
         const context = url.searchParams.get("context") === "true";
         const local_rerank = url.searchParams.get("local_rerank") !== "false";
         const namespace = url.searchParams.get("namespace") ?? "default";
+        const context_tokens = Number(url.searchParams.get("context_tokens") ?? "1024");
+        if (!Number.isInteger(context_tokens) || context_tokens < 0 || context_tokens > 4096) {
+          return jsonResponse({ error: "invalid_context_tokens" }, 400);
+        }
         const language = url.searchParams.get("language") ?? undefined;
         const seen_uris = url.searchParams.getAll("seen_uri");
         const path = url.searchParams.getAll("step");
@@ -128,7 +132,7 @@ Bun.serve({
         const res = await db.withContext(auth.tenant_id, auth.principal_id, async (tx) => {
           const rows = await tx.query<{ result: Record<string, unknown> }>(
             "SELECT mind.search_sources($1, $2::vector, $3::text::jsonb) AS result",
-            [q, vec, JSON.stringify({ limit: fetchLimit, namespace, language, source_kind, modality, context, local_rerank,
+            [q, vec, JSON.stringify({ limit: fetchLimit, namespace, language, source_kind, modality, context, context_tokens, local_rerank,
               seen_uris, relation_path: path.length ? path : undefined })]
           );
           return rows[0].result;

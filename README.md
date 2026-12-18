@@ -184,7 +184,19 @@ SELECT mind.search_sources('What does computeScore call?');
 
 For an explicit path, supply a source name or URI and one to three steps. A plus sign follows an outgoing edge and a minus sign follows an incoming edge. The search excludes cycles, checks access and edge validity at every step, and keeps up to 32 neighbors per intermediate expansion, ordered by weight. Only matching endpoints are returned. The parser also recognizes nested questions about a founder, owner, manager, employer or advisor. For unlinked documents, keyless search can retrieve evidence from separate clauses joined by “and” or “versus”.
 
-Code search recognizes definitions, references, callers, imports, and calls made by an indexed function. It cites the matched chunk and its line range. Matching relies on symbol names and source text. Dynamic dispatch, shadowed names, generated code and import aliases can produce ambiguous or incomplete results. Reingest existing code with `--force` to pick up newly recognized TypeScript and JavaScript methods and arrow functions.
+### Hierarchical ingestion and citations
+
+```bash
+qm ingest ./notes
+qm search "How long is a session valid?" --context-tokens 512
+qm ingest ./notes --sync
+```
+
+QuixiMind groups Markdown passages by nested headings and code passages by detected symbols. It embeds each passage with its document title and heading path. Search keeps the matching `snippet`, `chunk_id` and line range intact. The result also includes `heading_path`, `depth`, `parent_chunk_id` and up to two separately cited neighbors in `context_chunks`. Use `--context-tokens 0` to disable neighbors.
+
+Repeat imports skip embedding unchanged files and reuse matching vectors within edited files. Directory scans respect nested `.gitignore` files. **Use `--sync` only for a complete directory scan.** It soft-deletes previously imported files missing from that root, including newly ignored and empty text files. Ordinary imports retain missing files. See the [importer guide](mcp/README.md#ingest-a-markdown-code-or-image-folder) for root identity and upgrades.
+
+Code search recognizes definitions, references, callers, imports, and calls made by an indexed function. It cites the matched chunk and its line range. Matching relies on symbol names and source text. Dynamic dispatch, shadowed names, generated code and import aliases can produce ambiguous or incomplete results. Use the same root when reimporting a project.
 
 The [retrieval benchmarks](mcp/bench/README.md) use GBrain's fixtures and scorers, with keyless runs for both engines and local EmbeddingGemma runs for QuixiMind.
 

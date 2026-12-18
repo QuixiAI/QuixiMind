@@ -200,16 +200,19 @@ BEGIN
         content_hash = EXCLUDED.content_hash,
         trust        = EXCLUDED.trust,
         aliases      = EXCLUDED.aliases,
-        metadata     = mind.sources.metadata || EXCLUDED.metadata,
+        metadata     = (mind.sources.metadata - 'ingest_root' - 'ingest_prefix' - 'parser_version') || EXCLUDED.metadata,
         deleted_at   = NULL,
         updated_at   = now()
     RETURNING id INTO v_source_id;
 
     -- Clean up orphaned embedding_queue rows for old chunks before replacing them
-    DELETE FROM mind.embedding_queue
-    WHERE target_kind = 'source_chunk'
-      AND target_id IN (SELECT id FROM mind.source_chunks WHERE source_id = v_source_id);
-    DELETE FROM mind.source_chunks WHERE source_id = v_source_id;
+    -- Fresh sources have no old jobs. Avoid scanning the queue during bulk loads.
+    IF EXISTS (SELECT FROM mind.source_chunks WHERE source_id = v_source_id) THEN
+        DELETE FROM mind.embedding_queue
+        WHERE tenant_id = mind.current_tenant() AND target_kind = 'source_chunk'
+          AND target_id = ANY(ARRAY(SELECT id FROM mind.source_chunks WHERE source_id = v_source_id));
+        DELETE FROM mind.source_chunks WHERE source_id = v_source_id;
+    END IF;
 
     FOR v_chunk_text IN
         SELECT btrim(part)
@@ -251,7 +254,9 @@ $$;
 -- ----------------------------------------------------------------------------
 -- 1b. mind.ingest_source_chunks — ingest with client-supplied chunks & line spans
 -- ----------------------------------------------------------------------------
--- p_chunks: [{"content": "...", "line_start": 1, "line_end": 24, "metadata": {...}, "embedding": "[...]"}]
+-- Supply passages in document order. Optional 1-based heading_lines distinguish repeated headings.
+-- p_chunks: [{"content": "...", "heading_path": ["Guide", "Setup"], "heading_lines": [1, 4],
+--             "line_start": 4, "line_end": 24, "metadata": {}, "embedding": "[...]"}]
 CREATE OR REPLACE FUNCTION mind.ingest_source_chunks(
     p_uri            TEXT,
     p_content        TEXT,
@@ -281,6 +286,14 @@ DECLARE
     v_idx          INT := 0;
     v_chunks_count INT := 0;
     v_backfilled   INT := 0;
+    v_path TEXT[];
+    v_lines INT[];
+    v_previous_path TEXT[] := '{}';
+    v_previous_lines INT[] := '{}';
+    v_parents UUID[] := '{}';
+    v_depth INT;
+    v_common INT;
+    v_section_idx INT := 0;
 BEGIN
     IF p_chunks IS NULL OR jsonb_typeof(p_chunks) <> 'array' THEN
         RAISE EXCEPTION 'p_chunks must be a JSONB array';
@@ -364,21 +377,60 @@ BEGIN
         trust          = EXCLUDED.trust,
         aliases        = EXCLUDED.aliases,
         media_metadata = mind.sources.media_metadata || EXCLUDED.media_metadata,
-        metadata       = mind.sources.metadata || EXCLUDED.metadata,
+        metadata       = (mind.sources.metadata - 'ingest_root' - 'ingest_prefix' - 'parser_version') || EXCLUDED.metadata,
         deleted_at     = NULL,
         updated_at     = now()
+    WHERE EXCLUDED.metadata->>'ingest_root' IS NULL
+       OR mind.sources.metadata->>'ingest_root' IS NULL
+       OR mind.sources.metadata->>'ingest_root' = EXCLUDED.metadata->>'ingest_root'
     RETURNING id INTO v_source_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Source % belongs to another import root. Retry the import.', p_uri;
+    END IF;
 
-    DELETE FROM mind.embedding_queue
-    WHERE target_kind = 'source_chunk'
-      AND target_id IN (SELECT id FROM mind.source_chunks WHERE source_id = v_source_id);
-    DELETE FROM mind.source_chunks WHERE source_id = v_source_id;
+    -- Fresh sources have no old jobs. Avoid scanning the queue during bulk loads.
+    IF EXISTS (SELECT FROM mind.source_chunks WHERE source_id = v_source_id) THEN
+        DELETE FROM mind.embedding_queue
+        WHERE tenant_id = mind.current_tenant() AND target_kind = 'source_chunk'
+          AND target_id = ANY(ARRAY(SELECT id FROM mind.source_chunks WHERE source_id = v_source_id));
+        DELETE FROM mind.source_chunks WHERE source_id = v_source_id;
+    END IF;
 
     FOR v_item IN SELECT jsonb_array_elements(p_chunks) LOOP
         v_chunk_text := btrim(COALESCE(v_item->>'content', ''));
         IF v_chunk_text = '' THEN
             CONTINUE;
         END IF;
+
+        v_path := ARRAY(SELECT jsonb_array_elements_text(v_item->'heading_path'));
+        v_lines := ARRAY(SELECT jsonb_array_elements_text(v_item->'heading_lines')::int);
+        v_depth := cardinality(v_path);
+        IF v_depth > 64 OR cardinality(v_lines) NOT IN (0, v_depth) THEN
+            RAISE EXCEPTION 'Invalid chunk heading path or heading lines';
+        END IF;
+        -- Nonnegative indices are reserved for passages.
+        -- Store each section once at a negative index and reuse its ID while
+        -- the ordered input stays in that section.
+        v_common := 0;
+        WHILE v_common < LEAST(v_depth, cardinality(v_previous_path))
+          AND v_path[v_common + 1] = v_previous_path[v_common + 1]
+          AND v_lines[v_common + 1] IS NOT DISTINCT FROM v_previous_lines[v_common + 1]
+        LOOP
+            v_common := v_common + 1;
+        END LOOP;
+        FOR i IN v_common + 1 .. v_depth LOOP
+            v_section_idx := v_section_idx - 1;
+            INSERT INTO mind.source_chunks (
+                source_id, chunk_index, parent_chunk_id, depth, heading_path,
+                content, content_hash, line_start, line_end, embedding_status
+            ) VALUES (
+                v_source_id, v_section_idx, v_parents[i-1], i-1, v_path[1:i],
+                v_path[i], mind._sha256_hex(v_path[i]), v_lines[i], v_lines[i], 'skipped'
+            ) RETURNING id INTO v_chunk_id;
+            v_parents[i] := v_chunk_id;
+        END LOOP;
+        v_previous_path := v_path;
+        v_previous_lines := v_lines;
 
         v_vec := mind._parse_embedding(v_item->>'embedding');
         v_embed_stat := CASE WHEN v_vec IS NOT NULL THEN 'embedded'
@@ -387,11 +439,13 @@ BEGIN
 
         INSERT INTO mind.source_chunks (
             source_id, chunk_index, content, content_hash,
+            parent_chunk_id, depth, heading_path,
             line_start, line_end, language, symbol_name, symbol_kind, modality,
             embedding, embedding_model, embedding_status, embedded_at, metadata
         ) VALUES (
             v_source_id, v_idx, v_chunk_text,
             mind._sha256_hex(v_chunk_text),
+            v_parents[v_depth], v_depth, v_path,
             (v_item->>'line_start')::int,
             (v_item->>'line_end')::int,
             NULLIF(btrim(COALESCE(v_item->>'language', '')), ''),
@@ -407,7 +461,9 @@ BEGIN
 
         IF v_vec IS NULL AND COALESCE(NULLIF(btrim(v_item->>'modality'), ''), 'text') = 'text' THEN
             INSERT INTO mind.embedding_queue (target_kind, target_id, content, title)
-            VALUES ('source_chunk', v_chunk_id, v_chunk_text, p_title)
+            VALUES ('source_chunk', v_chunk_id, v_chunk_text,
+                concat_ws(' > ', NULLIF(p_title, ''), NULLIF(array_to_string(
+                    CASE WHEN v_path[1] = p_title THEN v_path[2:] ELSE v_path END, ' > '), '')))
             ON CONFLICT (tenant_id, target_kind, target_id) DO UPDATE SET
                 content = EXCLUDED.content, title = EXCLUDED.title, status = 'pending', attempts = 0, last_error = NULL;
         END IF;
@@ -638,7 +694,9 @@ BEGIN
     )
     ON CONFLICT (tenant_id, owner_id, namespace, src_type, src_id, rel_type, dst_type, dst_id) DO UPDATE SET
         weight     = EXCLUDED.weight,
-        properties = mind.edges.properties || EXCLUDED.properties,
+        properties = (CASE WHEN mind.edges.properties->>'origin' = 'file_import'
+                           THEN mind.edges.properties - 'origin'
+                           ELSE mind.edges.properties END) || EXCLUDED.properties,
         updated_at = now()
     RETURNING id INTO v_edge_id;
 

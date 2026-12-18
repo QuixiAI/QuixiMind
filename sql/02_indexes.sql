@@ -11,6 +11,8 @@ CREATE INDEX IF NOT EXISTS idx_sources_aliases
     ON mind.sources USING GIN (aliases);
 CREATE INDEX IF NOT EXISTS idx_source_chunks_tenant_source
     ON mind.source_chunks (tenant_id, source_id, chunk_index);
+CREATE INDEX IF NOT EXISTS idx_source_chunks_parent
+    ON mind.source_chunks (parent_chunk_id) WHERE parent_chunk_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_source_chunks_fts
     ON mind.source_chunks USING GIN (search_vector);
 CREATE INDEX IF NOT EXISTS idx_source_chunks_content_trgm
