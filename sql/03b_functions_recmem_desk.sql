@@ -40,7 +40,8 @@ BEGIN
         RAISE EXCEPTION 'p_content cannot be empty';
     END IF;
 
-    -- Ensure the session source exists
+    -- Ensure the session source exists and lock it FOR UPDATE so concurrent
+    -- appends to the same session_id serialize cleanly on chunk_index
     INSERT INTO mind.sources (namespace, uri, source_kind, title, content, content_hash, trust, metadata)
     VALUES (
         v_ns, v_uri, 'conversation', 'Session ' || btrim(p_session_id),
@@ -51,6 +52,8 @@ BEGIN
         updated_at = now(),
         deleted_at = NULL
     RETURNING id INTO v_source_id;
+
+    PERFORM 1 FROM mind.sources WHERE id = v_source_id FOR UPDATE;
 
     -- Idempotency: skip if the immediately preceding turn has the exact same hash
     SELECT id, content_hash INTO v_chunk_id, v_last_hash
@@ -321,13 +324,42 @@ CREATE OR REPLACE FUNCTION mind.promote_chunks(
     p_actor           TEXT DEFAULT 'recmem'
 ) RETURNS JSONB LANGUAGE plpgsql AS $$
 DECLARE
-    v_source_refs JSONB;
-    v_mem_res     JSONB;
-    v_mem_id      UUID;
-    v_rec         RECORD;
+    v_locked_ids     UUID[];
+    v_existing_mem   UUID;
+    v_source_refs    JSONB;
+    v_mem_res        JSONB;
+    v_mem_id         UUID;
+    v_rec            RECORD;
 BEGIN
     IF p_chunk_ids IS NULL OR array_length(p_chunk_ids, 1) IS NULL THEN
         RAISE EXCEPTION 'p_chunk_ids cannot be empty';
+    END IF;
+
+    -- Lock target chunks in deterministic UUID order (deadlock-free) so
+    -- concurrent agents/workers cannot double-promote the same chunks.
+    PERFORM id
+    FROM mind.source_chunks
+    WHERE id = ANY(p_chunk_ids)
+    ORDER BY id ASC
+    FOR UPDATE;
+
+    SELECT array_agg(id) INTO v_locked_ids
+    FROM mind.source_chunks
+    WHERE id = ANY(p_chunk_ids)
+      AND NOT (metadata ? 'promoted_memory_id');
+
+    IF v_locked_ids IS NULL OR array_length(v_locked_ids, 1) IS NULL THEN
+        SELECT (metadata->>'promoted_memory_id')::uuid INTO v_existing_mem
+        FROM mind.source_chunks
+        WHERE id = ANY(p_chunk_ids)
+          AND metadata ? 'promoted_memory_id'
+        LIMIT 1;
+
+        RETURN jsonb_build_object(
+            'already_promoted', TRUE,
+            'memory_id', v_existing_mem,
+            'promoted_chunks', 0
+        );
     END IF;
 
     SELECT COALESCE(jsonb_agg(jsonb_build_object(
@@ -338,7 +370,7 @@ BEGIN
     INTO v_source_refs
     FROM mind.source_chunks sc
     JOIN mind.sources s ON s.id = sc.source_id
-    WHERE sc.id = ANY(p_chunk_ids);
+    WHERE sc.id = ANY(v_locked_ids);
 
     v_mem_res := mind.remember(
         p_content     := p_summary_content,
@@ -349,7 +381,7 @@ BEGIN
         p_source_refs := v_source_refs,
         p_namespace   := p_namespace,
         p_embedding   := p_embedding,
-        p_metadata    := jsonb_build_object('promoted_from_chunks', p_chunk_ids),
+        p_metadata    := jsonb_build_object('promoted_from_chunks', v_locked_ids),
         p_actor       := p_actor
     );
     v_mem_id := (v_mem_res->>'memory_id')::uuid;
@@ -358,7 +390,7 @@ BEGIN
     FOR v_rec IN
         SELECT sc.id AS chunk_id, sc.source_id
         FROM mind.source_chunks sc
-        WHERE sc.id = ANY(p_chunk_ids)
+        WHERE sc.id = ANY(v_locked_ids)
     LOOP
         INSERT INTO mind.memory_sources (memory_id, source_id, chunk_id, role)
         VALUES (v_mem_id, v_rec.source_id, v_rec.chunk_id, 'origin')
@@ -369,6 +401,9 @@ BEGIN
         WHERE id = v_rec.chunk_id;
     END LOOP;
 
-    RETURN v_mem_res || jsonb_build_object('promoted_chunks', array_length(p_chunk_ids, 1));
+    RETURN v_mem_res || jsonb_build_object(
+        'already_promoted', FALSE,
+        'promoted_chunks', array_length(v_locked_ids, 1)
+    );
 END;
 $$;

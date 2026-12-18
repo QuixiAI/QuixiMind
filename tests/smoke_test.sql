@@ -304,7 +304,17 @@ BEGIN
             'Standardize on PostgreSQL 16 for memory stores.',
             'preference', 'DB Standard', 0.85
         );
-        ASSERT (v_prom->>'promoted_chunks')::int = 2, 'Expected 2 promoted chunks';
+        ASSERT (v_prom->>'promoted_chunks')::int = 2 AND (v_prom->>'already_promoted')::boolean = FALSE,
+            'Expected 2 promoted chunks on first promotion';
+
+        -- Concurrent/repeat promote_chunks on same chunks must be an idempotent no-op
+        v_prom := mind.promote_chunks(
+            ARRAY[(v_t1->>'chunk_id')::uuid, (v_t2->>'chunk_id')::uuid],
+            'Duplicate promotion attempt',
+            'preference', 'DB Standard', 0.85
+        );
+        ASSERT (v_prom->>'already_promoted')::boolean = TRUE AND (v_prom->>'promoted_chunks')::int = 0,
+            'Second promote_chunks on same chunks must return already_promoted=true';
 
         -- Cross-tenant isolation on desk_items
         PERFORM mind.set_tenant('tenant_beta', true);
