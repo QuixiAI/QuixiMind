@@ -105,6 +105,11 @@ BEGIN
                 AND (p.owner_id IS NULL OR p.owner_id=m.owner_id) AND p.metadata->>'project_id' IS NOT DISTINCT FROM m.metadata->>'project_id' AND mind.eligible(p.id,visited||mid))
                 THEN RETURN false; END IF;
             anchored := true;
+        ELSIF dep.kind='chunk_id' THEN
+            IF NOT EXISTS (SELECT FROM mind.source_chunks c JOIN mind.sources s ON s.id=c.source_id
+                WHERE c.id::text=dep.ref AND s.namespace=m.namespace AND mind.screen(c.content) IS NULL
+                AND mind.source_eligible(s) AND s.metadata->>'project_id' IS NOT DISTINCT FROM m.metadata->>'project_id')
+                THEN RETURN false; END IF;
         ELSIF dep.kind='source_id' THEN
             IF NOT EXISTS (SELECT FROM mind.sources s WHERE s.id::text=dep.ref AND s.namespace=m.namespace
                 AND mind.screen(s.content) IS NULL AND s.content_hash=dep.version AND (s.owner_id IS NULL OR s.owner_id=m.owner_id)

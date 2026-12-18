@@ -6,6 +6,23 @@ on:
   pull_request:
 
 jobs:
+  hermes-wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Check Hermes package and provider registration
+        run: |
+          python -m compileall -q extensions/hermes
+          python -m pip install --no-deps ./extensions/hermes
+          python - <<'PYTHON'
+          from importlib.metadata import entry_points
+          plugin, = entry_points(group="hermes_agent.memory_providers", name="quiximind")
+          assert plugin.value == "quiximind_hermes:register"
+          PYTHON
+
   sql-and-rls:
     runs-on: ubuntu-latest
     services:

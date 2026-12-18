@@ -291,7 +291,7 @@ CREATE OR REPLACE FUNCTION mind.find_recurring_turns(
         FROM mind.source_chunks sc
         JOIN mind.sources s ON s.id = sc.source_id
         WHERE s.namespace = COALESCE(NULLIF(btrim(p_namespace), ''), 'default')
-          AND s.source_kind = 'conversation' AND mind.source_eligible(s)
+          AND s.source_kind = 'conversation' AND mind.source_eligible(s) AND mind.screen(sc.content) IS NULL
           AND s.owner_id IS NOT DISTINCT FROM mind.current_owner()
           AND s.deleted_at IS NULL
           AND mind.can_access_namespace(s.namespace)
@@ -361,7 +361,7 @@ BEGIN
     IF EXISTS (SELECT FROM unnest(p_chunk_ids) cid WHERE NOT EXISTS (
         SELECT FROM mind.source_chunks c JOIN mind.sources s ON s.id=c.source_id
         WHERE c.id=cid AND s.namespace=p_namespace AND s.owner_id IS NOT DISTINCT FROM mind.current_owner()
-          AND mind.source_eligible(s))) THEN RAISE EXCEPTION 'untrusted or missing promotion input'; END IF;
+          AND mind.source_eligible(s) AND mind.screen(c.content) IS NULL)) THEN RAISE EXCEPTION 'untrusted or missing promotion input'; END IF;
     -- Lock target chunks in deterministic UUID order (deadlock-free) so
     -- concurrent agents/workers cannot double-promote the same chunks.
     PERFORM id

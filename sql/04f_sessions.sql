@@ -1,9 +1,18 @@
 -- Explicit archive lookup, independent of trust for automatic recall.
 CREATE OR REPLACE FUNCTION mind.session_search(opts jsonb) RETURNS jsonb LANGUAGE sql STABLE AS $$
-WITH params AS (
+WITH input AS (
     SELECT nullif(trim(opts->>'query'),'') q,coalesce(opts->>'action','browse') act,
       least(100,greatest(1,coalesce((opts->>'limit')::int,10))) n,
       (opts->>'embedding')::vector vec
+), params AS (
+    -- Natural questions often contain words absent from a relevant turn.
+    -- Keep exact phrases strict and use partial term coverage for free text.
+    SELECT *,websearch_to_tsquery('english',q) exact_query,
+      CASE WHEN q LIKE '%"%' THEN websearch_to_tsquery('english',q) ELSE
+        (SELECT string_agg(quote_literal(term),' | ')::tsquery
+         FROM (SELECT unnest(tsvector_to_array(to_tsvector('english',q))) term LIMIT 64) terms)
+      END terms_query
+    FROM input
 ), hits AS (
     SELECT s.metadata->>'session_id' session_id,s.metadata->>'parent_session_id' parent_session_id,
       coalesce(s.metadata->>'root_session_id',s.metadata->>'session_id') root_session_id,
@@ -11,7 +20,8 @@ WITH params AS (
       (c.metadata->>'turn_at')::timestamptz turn_at,left(mind.safe_excerpt(c.content),2000) excerpt,
       s.uri||'#chunk='||c.chunk_index citation,
       CASE WHEN q IS NULL THEN 0 ELSE
-        coalesce(ts_rank_cd(c.search_vector,websearch_to_tsquery('english',q)),0)
+        coalesce(ts_rank_cd(c.search_vector,exact_query),0)
+        + coalesce(ts_rank(c.search_vector,terms_query),0)
         + CASE WHEN strpos(lower(c.content),lower(q))>0 THEN 1 ELSE 0 END
         + coalesce(1-(c.embedding <=> vec),0) END score
     FROM mind.sources s JOIN mind.source_chunks c ON c.source_id=s.id CROSS JOIN params
@@ -27,7 +37,7 @@ WITH params AS (
       AND (opts->>'participant_id' IS NULL OR c.metadata->>'participant_id'=opts->>'participant_id')
       AND (opts->>'after' IS NULL OR (c.metadata->>'turn_at')::timestamptz>=(opts->>'after')::timestamptz)
       AND (opts->>'before' IS NULL OR (c.metadata->>'turn_at')::timestamptz<(opts->>'before')::timestamptz)
-      AND (q IS NULL OR c.search_vector @@ websearch_to_tsquery('english',q)
+      AND (q IS NULL OR c.search_vector @@ terms_query
            OR strpos(lower(c.content),lower(q))>0 OR (vec IS NOT NULL AND c.embedding <=> vec < 0.55))
       AND (act<>'scroll' OR abs(c.chunk_index-(opts->>'anchor')::int)<=((n-1)/2))
 ), ranked AS (

@@ -25,6 +25,7 @@ DECLARE
     deps uuid[] := '{}';
     ids uuid[] := '{}';
     op text;
+    needle text;
     body text;
     typ mind.memory_type;
     fingerprint text;
@@ -68,17 +69,29 @@ BEGIN
         op := change->>'op';
         target := (change->>'id')::uuid;
         body := nullif(trim(change->>'content'),'');
-        IF op IS NULL OR op NOT IN ('add','replace','remove') OR (op='add')<>(target IS NULL)
-          OR (op<>'remove' AND (body IS NULL OR length(body)>2000)) THEN RAISE EXCEPTION 'invalid change'; END IF;
+        IF op IS NULL OR op NOT IN ('add','replace','remove','patch','publish') OR (op='add')<>(target IS NULL)
+          OR (op NOT IN ('remove','publish') AND (body IS NULL OR length(body)>2000)) THEN RAISE EXCEPTION 'invalid change'; END IF;
         m := NULL;
         fingerprint := NULL;
         IF target IS NOT NULL THEN
             SELECT * INTO m FROM mind.memories WHERE id=target AND tenant_id=mind.current_tenant()
               AND owner_id IS NOT DISTINCT FROM mind.current_owner() AND namespace=ns AND status='active'
-              AND metadata->>'project_id' IS NOT DISTINCT FROM proj AND mind.eligible(id) FOR UPDATE;
+              AND metadata->>'project_id' IS NOT DISTINCT FROM proj AND deleted_at IS NULL
+              AND ((op='publish' AND metadata->>'review_only'='true' AND trust='agent_inferred'
+                    AND NOT metadata ? 'hermes_target' AND mind.screen(content) IS NULL)
+                OR (op<>'publish' AND mind.eligible(id))) FOR UPDATE;
             IF NOT FOUND OR target=ANY(deps) THEN RAISE EXCEPTION 'stale or inaccessible target'; END IF;
             fingerprint := mind._sha256_hex(jsonb_build_array(m.content,m.type,m.trust,m.title,m.metadata,m.source_refs,m.valid_until)::text);
             IF act='approve' AND fingerprint IS DISTINCT FROM change->>'version' THEN RAISE EXCEPTION 'stale edit'; END IF;
+            IF op='publish' THEN body := m.content; END IF;
+            IF op='patch' THEN
+                needle := nullif(change->>'find','');
+                IF needle IS NULL OR strpos(m.content,needle)=0 OR
+                   strpos(substr(m.content,strpos(m.content,needle)+1),needle)>0 THEN RAISE EXCEPTION 'ambiguous patch'; END IF;
+                body := replace(m.content,needle,body);
+                IF length(body)>2000 THEN RAISE EXCEPTION 'patch too large'; END IF;
+                op := 'replace';
+            END IF;
             deps := deps || target;
         END IF;
         FOR ref IN SELECT value FROM jsonb_array_elements(coalesce(change->'evidence','[]')) LOOP
@@ -93,19 +106,29 @@ BEGIN
             ELSE RAISE EXCEPTION 'invalid proposal evidence'; END IF;
         END LOOP;
         typ := coalesce((change->>'type')::mind.memory_type,m.type,'semantic');
-        IF mind.screen(change::text) IS NOT NULL THEN
+        IF mind.screen(change::text) IS NOT NULL OR mind.screen(body) IS NOT NULL THEN
             IF act='approve' THEN RAISE EXCEPTION 'unsafe proposal'; END IF;
             state := 'quarantined';
         END IF;
         IF act='propose' THEN
             batch := batch || jsonb_strip_nulls(jsonb_build_object('op',op,'id',target,'version',fingerprint,
-              'before',m.content,'content',body,'type',typ,'evidence',change->'evidence'));
+              'before',m.content,'content',body,'type',typ,'evidence',change->'evidence',
+              'capture_kind',change->'capture_kind','keywords',change->'keywords','channel',change->'channel'));
+        ELSIF op='publish' THEN
+            UPDATE mind.memories SET trust='user_direct',metadata=metadata-'review_only'||
+              jsonb_build_object('proposal_id',p.id),updated_at=now() WHERE id=target;
+            ids := ids || target;
         ELSIF op='remove' THEN
             PERFORM mind.forget(target,'approved proposal');
         ELSE
             mid := (mind.remember(body,typ,p_namespace:=ns,p_source_refs:=coalesce(change->'evidence','[]'),
               p_metadata:=jsonb_strip_nulls(jsonb_build_object('session_id',p.session_id,'participant_id',p.participant_id,
-              'project_id',proj,'proposal_id',p.id)),p_actor:='human-review')->>'memory_id')::uuid;
+              'project_id',proj,'proposal_id',p.id,'capture_kind',change->>'capture_kind')),
+              p_actor:='human-review')->>'memory_id')::uuid;
+            IF change->>'capture_kind'='intent' THEN
+                PERFORM mind.intent('create',jsonb_build_object('namespace',ns,'project_id',proj,'memory_id',mid,
+                    'message',body,'keywords',change->'keywords','channel',change->>'channel'));
+            END IF;
             IF target IS NOT NULL THEN PERFORM mind.supersede(target,mid,'approved proposal'); END IF;
             ids := ids || mid;
         END IF;

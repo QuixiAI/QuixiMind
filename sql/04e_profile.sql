@@ -56,7 +56,11 @@ END $$;
 CREATE OR REPLACE FUNCTION mind.profile_action(opts jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
 BEGIN
  IF opts->>'action' IN ('pin','unpin','refresh') THEN
-   IF opts->>'action'<>'refresh' AND opts->>'id' IS NULL THEN RAISE EXCEPTION 'memory id required'; END IF;
+   IF opts->>'action'<>'refresh' AND NOT EXISTS(SELECT FROM mind.memories
+     WHERE id=(opts->>'id')::uuid AND tenant_id=mind.current_tenant() AND owner_id IS NOT DISTINCT FROM mind.current_owner()
+       AND namespace=coalesce(opts->>'namespace','default')
+       AND metadata->>'project_id' IS NOT DISTINCT FROM opts->>'project_id')
+     THEN RAISE EXCEPTION 'memory id in this project required'; END IF;
    PERFORM mind.profile_pin(CASE WHEN opts->>'action'<>'refresh' THEN (opts->>'id')::uuid END,
      opts->>'action'='pin',coalesce(opts->>'namespace','default'));
  END IF;

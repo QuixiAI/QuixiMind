@@ -37,9 +37,10 @@ test("MCP preserves namespaces, evidence and historical confidence", async () =>
     expect((await call("ingest_source", doc)).source_id).toBe(imported.source_id);
     const match = await call("search_sources", { namespace, query: "Dublin", context_tokens: 0 });
     expect(match.results[0].heading_path).toEqual(["Operations", "Region"]);
-    const { memory_id } = await call("remember", {
+    const { memory_id, proposal_id } = await call("remember", {
       namespace, content: "Deploy to Dublin", source_ref: "ops:0", confidence: 0.6,
     });
+    expect(proposal_id).toBeDefined();
     const before = await call("recall", { query: "Dublin", namespace });
     expect(before.results[0].source_refs[0].ref).toBe("ops:0");
     const { events } = await call("belief_history", { memory_id });

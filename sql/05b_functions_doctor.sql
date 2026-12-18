@@ -155,6 +155,7 @@ BEGIN
     RETURN jsonb_build_object(
         'tenant_id', mind.current_tenant(),
         'healthy', v_healthy,
+        'memory', CASE WHEN mind.can_access_namespace(coalesce(p_namespace,'default')) THEN mind.memory_stats(jsonb_build_object('namespace',p_namespace)) END,
         'checks', v_checks
     );
 END;

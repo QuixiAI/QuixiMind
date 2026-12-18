@@ -202,6 +202,38 @@ Folder imports begin in manual search. Approval applies to the entire canonical 
 
 Direct user memories and reviewed documents can contribute to automatic context. Inferred memories require complete trusted dependencies. Missing, changed, revoked or cyclic evidence fails closed. Agent writes and raw transcripts remain review-only. SQL administrators are trusted to assign provenance. The [optional OpenClaw plugin](extensions/openclaw/) provides verified pre-compaction saves, reminders, private storage and bounded host-model recall.
 
+### Core memory and review
+
+`qm profile show` reports separate usage for preferences and pinned agent notes. Defaults are 1,375 and 2,200 characters. Change `profile.user_chars` and `profile.agent_chars` in `mind.config` to set different capacities. OpenClaw saves the membership IDs and their revision for a session. Deleted, superseded or ineligible evidence drops out on the next request. Use `qm profile pin UUID`, `qm profile unpin UUID` or `qm profile refresh` to refresh the selection.
+
+```sh
+qm memory propose '[{"op":"add","type":"preference","content":"Use metric units"}]'
+qm memory pending
+qm memory review PROPOSAL_UUID
+qm memory approve PROPOSAL_UUID
+qm memory status
+```
+
+`qm memory reject PROPOSAL_UUID` closes a proposal without publishing it. One batch can contain up to 24 changes. Use `replace` with `id` and `content`, `patch` with `id`, a unique `find` string and replacement `content`, or `remove` with `id`. The database checks scope, versions and evidence again before publishing the entire batch. Pending changes expire after 30 days. The `propose_memory` MCP tool can stage changes. Approval requires an administrator through the CLI or `POST /memory`. `memory_stats` returns aggregate counts and profile capacity without note text. Usage counters cover turns with delivery IDs and model usage reported by the host.
+
+Automatic context screens for common credential patterns, hidden control characters and instruction overrides. This is a heuristic. Keep secrets out of indexed data. Explicit source lookup can still return unsafe raw material. Treat all retrieved text as data.
+
+### Conversation history
+
+The [Hermes provider](extensions/hermes/) and [OpenClaw plugin](extensions/openclaw/) keep transcript capture and periodic learning off by default. Enable them independently. Each host uses its own owner, namespace and data directory. The CLI infers the current project. Use `--global` for records without a project or `--project NAME` for a configured project.
+
+```sh
+qm sessions browse
+qm sessions discover "green tea" --exclude CURRENT_SESSION
+qm sessions search "tea" --speaker user --session SESSION
+qm sessions read --session SESSION --offset 10 --limit 10
+qm sessions scroll --session SESSION --anchor 14 --limit 5
+qm sessions import turns.jsonl --dry-run
+qm sessions import turns.jsonl --confirm FINGERPRINT
+```
+
+The archive supports `--after` and `--before` ISO timestamps, `--participant` and `--lineage ROOT_SESSION`. Scroll anchors are zero-based chunk indexes. Search returns a citation and up to 2,000 characters per excerpt. For import, supply one JSON object per line with `session_id`, stable `message_id`, `speaker` (`user` or `assistant`) and `text`. Optional fields include `turn_at` and `participant_id`. The preview rolls back the import. Replaying the same IDs is safe and conflicting content aborts the batch.
+
 ### Reminders and forgetting
 
 ```sh
@@ -288,6 +320,7 @@ QuixiMind/
 │   ├── 05b_functions_doctor.sql
 │   ├── 06_views.sql
 │   └── 07_rls.sql
+├── extensions/hermes/      # Optional Hermes memory provider
 ├── extensions/openclaw/    # Optional memory-slot provider
 ├── mcp/                   # First-party thin MCP server + PGLite + ingestor + embeddinggemma.c worker
 ├── cli/                   # First-party native Rust CLI (`qm`) with embedded SQL & TLS

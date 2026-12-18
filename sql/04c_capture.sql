@@ -99,7 +99,7 @@ DECLARE
     ns text := coalesce(opts->>'namespace','default');
     sess text := nullif(trim(opts->>'session_id'),'');
     project text := opts->>'project_id';
-    op text := 'flush/'||mind._sha256_hex(jsonb_build_array(project,opts->>'flush_id')::text);
+    op text := 'flush/'||mind._sha256_hex(jsonb_build_array(project,sess,opts->>'participant_id',opts->>'flush_id')::text);
     fact jsonb;
     evidence jsonb;
     refs jsonb;
@@ -154,7 +154,11 @@ BEGIN
             saved := saved || (mind.memory_action(meta||jsonb_build_object('action','propose','namespace',ns,
               'changes',jsonb_build_array(jsonb_build_object('op',CASE WHEN kind='correction' AND fact ? 'corrects'
               THEN 'replace' ELSE 'add' END,'id',CASE WHEN kind='correction' THEN fact->>'corrects' END,
-              'content',claim,'evidence',refs,'type',CASE WHEN kind IN ('procedural','preference') THEN kind END))))->>'id')::uuid;
+              'content',claim,'evidence',refs,'capture_kind',kind,
+              'keywords',CASE WHEN kind='intent' THEN fact->'keywords' END,
+              'channel',CASE WHEN kind='intent' THEN opts->>'channel' END,
+              'type',CASE WHEN kind IN ('procedural','preference') THEN kind
+                          WHEN kind IN ('intent','commitment') THEN 'goal' END))))->>'id')::uuid;
             CONTINUE;
         END IF;
         -- Serialize identical claims across sessions and attach new evidence.

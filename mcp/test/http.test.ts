@@ -71,6 +71,34 @@ test("bearer context and delegated capture check roles and owners", async () => 
     };
     expect((await send("invalid", "/context", { query: "hello" })).status).toBe(401);
     expect((await send(reader, "/flush", fact)).status).toBe(403);
+    const note = await (
+      await send(admin, "/provider", { action: "store", namespace: "default", text: "Review this draft" })
+    ).json();
+    expect(note.proposal_id).toBeDefined();
+    expect((await send(reader, "/memory", { action: "approve", id: note.proposal_id })).status).toBe(403);
+    expect(await (await send(reader, "/memory_stats", {})).json()).toMatchObject({ pending: 1 });
+    expect(await (await send(other, "/memory_stats", {})).json()).toMatchObject({ pending: 0 });
+    expect(
+      await (await send(admin, "/memory", { action: "approve", id: note.proposal_id })).json(),
+    ).toMatchObject({ status: "approved" });
+    expect(
+      (
+        await send(admin, "/provider", {
+          action: "usage",
+          namespace: "default",
+          model_tokens: 100,
+          cost_usd: 0.003,
+        })
+      ).ok,
+    ).toBe(true);
+    expect((await send(admin, "/prefetch", { query: "river bend", session_id: "a" })).ok).toBe(true);
+    const prepared = await (
+      await send(admin, "/context", { query: "river bend", session_id: "a", turn_id: "real" })
+    ).json();
+    expect(prepared.diagnostics.prefetch_hit).toBe(true);
+    expect(await (await send(reader, "/memory_stats", {})).json()).toMatchObject({
+      retrieval: { model_tokens: 100, cache_hits: 1, requests: 1 },
+    });
     const saved = await send(admin, "/flush", fact);
     if (!saved.ok) throw Error(await saved.text());
     expect(await (await send(reader, "/context", { query: "hello" })).json()).toMatchObject({ count: 1 });
