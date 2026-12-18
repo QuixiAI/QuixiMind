@@ -112,6 +112,8 @@ DECLARE
     v_namespace          TEXT    := COALESCE(NULLIF(p_opts->>'namespace', ''), 'default');
     v_scope              TEXT    := COALESCE(NULLIF(p_opts->>'scope', ''), 'all'); -- 'all' | 'private' | 'shared'
     v_limit              INT     := LEAST(100, GREATEST(1, COALESCE((p_opts->>'limit')::int, 10)));
+    v_reinforce          BOOLEAN := COALESCE((p_opts->>'reinforce')::boolean, TRUE);
+    v_returned_ids       UUID[];
     v_include_superseded BOOLEAN := COALESCE((p_opts->>'include_superseded')::boolean, FALSE);
     v_types              TEXT[]  := CASE
                                       WHEN p_opts ? 'types' AND jsonb_typeof(p_opts->'types') = 'array'
@@ -207,6 +209,28 @@ BEGIN
           )
         LIMIT v_limit * 4
     ),
+    -- Arm 4: precomputed 1-hop associative neighborhood expansion from top seed hits
+    seeds AS (
+        SELECT id FROM vec_arm WHERE rnk <= 5
+        UNION
+        SELECT id FROM fts_arm WHERE rnk <= 5
+        UNION
+        SELECT id FROM name_arm WHERE rnk <= 5
+    ),
+    nbr_arm AS (
+        SELECT
+            (elem->>'neighbor_id')::uuid AS id,
+            MAX(COALESCE((elem->>'weight')::float, 0.5)) AS nbr_weight,
+            row_number() OVER (ORDER BY MAX(COALESCE((elem->>'weight')::float, 0.5)) DESC) AS rnk
+        FROM mind.memory_neighborhoods mn
+        JOIN seeds s ON s.id = mn.memory_id
+        CROSS JOIN LATERAL jsonb_array_elements(mn.neighbors) AS elem
+        WHERE (elem->>'neighbor_id') ~ '^[0-9a-f-]{36}$'
+          AND (elem->>'neighbor_id')::uuid IN (SELECT id FROM eligible)
+          AND (elem->>'neighbor_id')::uuid NOT IN (SELECT id FROM seeds)
+        GROUP BY (elem->>'neighbor_id')::uuid
+        LIMIT v_limit * 2
+    ),
     fused AS (
         SELECT
             e.id,
@@ -233,6 +257,7 @@ BEGIN
                 COALESCE(v_w_vec / (v_rrf_k + v.rnk), 0.0)
                 + COALESCE(v_w_fts / (v_rrf_k + f.rnk), 0.0)
                 + COALESCE(v_w_name / (v_rrf_k + n.rnk), 0.0)
+                + COALESCE((0.45 * nb.nbr_weight) / (v_rrf_k + nb.rnk), 0.0)
             )
             * (0.55 + 0.25 * e.confidence + 0.20 * mind._trust_weight(e.trust))
             * (0.75 + 0.25 * mind.calculate_strength(e.importance, e.decay_rate, e.reinforcement_count, e.last_reinforced_at, e.created_at))
@@ -246,13 +271,15 @@ BEGIN
                 WHEN COALESCE(v.cosine, 0.0) >= 0.80     THEN 'high_vector_match'
                 WHEN f.fts_score IS NOT NULL             THEN 'keyword_exact'
                 WHEN v.cosine IS NOT NULL                THEN 'weak_semantic'
+                WHEN nb.id IS NOT NULL                   THEN 'graph_neighbor'
                 ELSE 'weak_lexical'
             END AS evidence_kind
         FROM eligible e
-        LEFT JOIN vec_arm  v ON v.id = e.id
-        LEFT JOIN fts_arm  f ON f.id = e.id
-        LEFT JOIN name_arm n ON n.id = e.id
-        WHERE v.id IS NOT NULL OR f.id IS NOT NULL OR n.id IS NOT NULL
+        LEFT JOIN vec_arm  v  ON v.id  = e.id
+        LEFT JOIN fts_arm  f  ON f.id  = e.id
+        LEFT JOIN name_arm n  ON n.id  = e.id
+        LEFT JOIN nbr_arm  nb ON nb.id = e.id
+        WHERE v.id IS NOT NULL OR f.id IS NOT NULL OR n.id IS NOT NULL OR nb.id IS NOT NULL
     ),
     ranked AS (
         SELECT
@@ -295,9 +322,24 @@ BEGIN
             'source_refs', r.source_refs,
             'contradictions', r.contradictions
         ) ORDER BY r.final_score DESC), '[]'::jsonb),
-        (SELECT r2.evidence_kind FROM ranked r2 ORDER BY r2.final_score DESC LIMIT 1)
-    INTO v_results, v_top_evidence
+        (SELECT r2.evidence_kind FROM ranked r2 ORDER BY r2.final_score DESC LIMIT 1),
+        (SELECT array_agg(r3.id) FROM ranked r3)
+    INTO v_results, v_top_evidence, v_returned_ids
     FROM ranked r;
+
+    -- Auto-reinforce writable memories surfaced by recall (never fails for readers or shared memories)
+    IF v_reinforce AND v_returned_ids IS NOT NULL AND array_length(v_returned_ids, 1) > 0 THEN
+        BEGIN
+            UPDATE mind.memories
+            SET reinforcement_count = reinforcement_count + 1,
+                last_reinforced_at  = now()
+            WHERE id = ANY(v_returned_ids)
+              AND deleted_at IS NULL
+              AND (mind.current_owner() IS NULL OR owner_id = mind.current_owner());
+        EXCEPTION WHEN OTHERS THEN
+            NULL;
+        END;
+    END IF;
 
     v_create_safety := CASE
         WHEN v_top_evidence IN ('alias_hit', 'exact_title_match', 'high_vector_match') THEN 'exists'
@@ -695,8 +737,8 @@ CREATE OR REPLACE FUNCTION mind.belief_history(p_memory_id UUID)
 RETURNS JSONB LANGUAGE sql STABLE AS $$
     SELECT jsonb_build_object(
         'memory_id', p_memory_id,
-        'current_confidence', (SELECT confidence FROM mind.memories WHERE id = p_memory_id),
-        'status', (SELECT status FROM mind.memories WHERE id = p_memory_id),
+        'current_confidence', (SELECT confidence FROM mind.memories WHERE id = p_memory_id AND mind.can_access_namespace(namespace)),
+        'status', (SELECT status FROM mind.memories WHERE id = p_memory_id AND mind.can_access_namespace(namespace)),
         'events', COALESCE((
             SELECT jsonb_agg(jsonb_build_object(
                 'id', id,
@@ -712,6 +754,7 @@ RETURNS JSONB LANGUAGE sql STABLE AS $$
             ) ORDER BY id ASC)
             FROM mind.belief_events
             WHERE memory_id = p_memory_id
+              AND mind.can_access_namespace(namespace)
         ), '[]'::jsonb)
     );
 $$;

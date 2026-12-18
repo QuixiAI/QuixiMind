@@ -75,10 +75,10 @@ CREATE INDEX IF NOT EXISTS idx_supersessions_superseded
 CREATE INDEX IF NOT EXISTS idx_desk_items_session
     ON mind.desk_items (tenant_id, session_id, pinned DESC, last_accessed_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_desk_items_session_chunk
-    ON mind.desk_items (tenant_id, session_id, source_chunk_id)
+    ON mind.desk_items (tenant_id, owner_id, session_id, source_chunk_id) NULLS NOT DISTINCT
     WHERE source_chunk_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_desk_items_session_memory
-    ON mind.desk_items (tenant_id, session_id, memory_id)
+    ON mind.desk_items (tenant_id, owner_id, session_id, memory_id) NULLS NOT DISTINCT
     WHERE memory_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_desk_items_gc
     ON mind.desk_items (tenant_id, expires_at)

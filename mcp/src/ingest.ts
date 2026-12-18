@@ -245,8 +245,9 @@ function chunkMarkdown(raw: string, startLineIdx: number): ParsedChunk[] {
   return chunks;
 }
 
-function extractLinks(raw: string): string[] {
+function extractLinks(raw: string, sourceUri: string): string[] {
   const targets = new Set<string>();
+  const baseDir = posix.dirname(sourceUri);
   for (const m of raw.matchAll(/\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]/g)) {
     const t = m[1].trim();
     if (t) targets.add(t);
@@ -254,7 +255,10 @@ function extractLinks(raw: string): string[] {
   for (const m of raw.matchAll(/\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)/g)) {
     const href = m[1].trim();
     if (href && !/^(https?:|mailto:|#)/i.test(href)) {
-      targets.add(href.replace(/^\.\//, ""));
+      const resolved = baseDir === "."
+        ? posix.normalize(href)
+        : posix.normalize(posix.join(baseDir, href));
+      targets.add(resolved.replace(/^\.\//, ""));
     }
   }
   return Array.from(targets);
@@ -389,7 +393,7 @@ async function main() {
     const firstHeading = lines.find((l) => /^#\s+/.test(l))?.replace(/^#\s+/, "").trim();
     const title = fm.title ?? firstHeading ?? uri;
     const chunks = codeLang ? chunkCode(raw, codeLang) : chunkMarkdown(raw, fm.bodyStartLine);
-    const links = sourceKind === "markdown" ? extractLinks(raw) : [];
+    const links = sourceKind === "markdown" ? extractLinks(raw, uri) : [];
     const symbolsInFile = chunks.filter((c) => c.symbol_name).length;
 
     if (embed && embedCfg.url && chunks.length > 0) {

@@ -18,6 +18,16 @@ const db = await openMindDb();
 const embedCfg = loadEmbedConfig();
 const rerankCfg = loadRerankConfig();
 
+// Always forward DEFAULT_OWNER unless explicitly overridden per tool call
+function withOwner<T>(
+  tenantId: string,
+  ownerId: string | null | undefined,
+  fn: Parameters<typeof db.withContext<T>>[2]
+): Promise<T> {
+  const effectiveOwner = ownerId === undefined ? DEFAULT_OWNER : ownerId;
+  return db.withContext(tenantId, DEFAULT_PRINCIPAL, fn, effectiveOwner);
+}
+
 const server = new McpServer({
   name: "quiximind",
   version: "0.3.0",
@@ -461,13 +471,14 @@ server.tool(
     allowed_namespaces: z.array(z.string()).default(["*"]),
     denied_uri_prefixes: z.array(z.string()).default([]),
     ttl_hours: z.number().int().min(1).default(720),
+    owner_id: z.string().nullable().optional(),
     tenant_id: z.string().default(DEFAULT_TENANT),
   },
-  async ({ subject, role, allowed_namespaces, denied_uri_prefixes, ttl_hours, tenant_id }) => {
-    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+  async ({ subject, role, allowed_namespaces, denied_uri_prefixes, ttl_hours, owner_id, tenant_id }) => {
+    const result = await withOwner(tenant_id, owner_id, async (tx) => {
       const [row] = await tx.query<{ result: unknown }>(
-        "SELECT mind.mint_token($1, $2, $3::text[], $4::text[], ARRAY['read','write'], $5) AS result",
-        [subject, role, allowed_namespaces, denied_uri_prefixes, ttl_hours]
+        "SELECT mind.mint_token($1, $2, $3::text[], $4::text[], ARRAY['read','write'], $5, '', $6) AS result",
+        [subject, role, allowed_namespaces, denied_uri_prefixes, ttl_hours, owner_id ?? null]
       );
       return row.result;
     });

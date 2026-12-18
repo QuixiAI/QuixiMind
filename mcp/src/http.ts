@@ -21,6 +21,7 @@ interface AuthResult {
   reason?: string;
   tenant_id?: string;
   principal_id?: string;
+  owner_id?: string | null;
   role?: string;
   scopes?: string[];
 }
@@ -78,7 +79,7 @@ Bun.serve({
             [q, vec, JSON.stringify({ limit: fetchLimit, namespace })]
           );
           return rows[0].result;
-        });
+        }, auth.owner_id ?? null);
 
         const rawItems = (res.results as Array<Record<string, unknown>>) ?? [];
         const reranked = await tryRerank(q, rawItems, (r) => String(r.content ?? ""), limit, rerankCfg);
@@ -99,7 +100,7 @@ Bun.serve({
             [q, vec, JSON.stringify({ limit: fetchLimit, namespace, language })]
           );
           return rows[0].result;
-        });
+        }, auth.owner_id ?? null);
 
         const rawItems = (res.results as Array<Record<string, unknown>>) ?? [];
         const reranked = await tryRerank(q, rawItems, (r) => String(r.snippet ?? ""), limit, rerankCfg);
@@ -133,7 +134,7 @@ Bun.serve({
             ]
           );
           return rows[0].result;
-        });
+        }, auth.owner_id ?? null);
         return jsonResponse(res, 201);
       }
 
@@ -142,7 +143,7 @@ Bun.serve({
         const res = await db.withContext(auth.tenant_id, auth.principal_id, async (tx) => {
           const rows = await tx.query<{ result: unknown }>("SELECT mind.stats($1) AS result", [namespace]);
           return rows[0].result;
-        });
+        }, auth.owner_id ?? null);
         return jsonResponse(res);
       }
 

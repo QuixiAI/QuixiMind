@@ -383,7 +383,40 @@ BEGIN
         v_f := mind.forget((v_priv1->>'memory_id')::uuid);
         ASSERT (v_f->>'forgotten')::boolean = FALSE, 'agent:2 must NOT be able to forget agent:1 private memory';
 
-        PERFORM mind.set_owner(NULL, true);
+        -- Regression test for Bug #1: agent:2 calling add_evidence on shared memory must return applied=false
+        v_r := mind.add_evidence((v_shared->>'memory_id')::uuid, 'contradicts', '{"ref": "agent2:sneak", "trust": 1.0}'::jsonb);
+        ASSERT (v_r->>'applied')::boolean = FALSE AND (v_r->>'reason') IN ('not_found', 'not_writable_by_owner'),
+            'agent:2 must NOT be able to revise shared org memory via add_evidence';
+
+        -- Regression test for Bug #2 & #3: reader principal cannot write or mint_token
+        PERFORM mind.set_context('tenant_alpha', NULL, true, NULL);
+        DECLARE
+            v_rtok   JSONB;
+            v_rauth  JSONB;
+            v_denied BOOLEAN := FALSE;
+        BEGIN
+            v_rtok := mind.mint_token('reader@acme.com', 'reader', ARRAY['default'], '{}', ARRAY['read'], 24, '', 'agent:reader');
+            v_rauth := mind.authenticate_token(v_rtok->>'token');
+            ASSERT v_rauth->>'owner_id' = 'agent:reader', 'authenticate_token must return pinned owner_id';
+
+            PERFORM mind.set_context(v_rauth->>'tenant_id', (v_rauth->>'principal_id')::uuid, true, v_rauth->>'owner_id');
+            BEGIN
+                PERFORM mind.remember('Reader trying to write');
+            EXCEPTION WHEN insufficient_privilege THEN
+                v_denied := TRUE;
+            END;
+            ASSERT v_denied, 'reader principal must be blocked from mind.remember';
+
+            v_denied := FALSE;
+            BEGIN
+                PERFORM mind.mint_token('escalated@acme.com', 'admin');
+            EXCEPTION WHEN insufficient_privilege THEN
+                v_denied := TRUE;
+            END;
+            ASSERT v_denied, 'non-admin principal must be blocked from mind.mint_token';
+        END;
+
+        PERFORM mind.set_context('tenant_alpha', NULL, true, NULL);
 
         -- Verify mind.owners registry & RLS isolation
         PERFORM mind.upsert_owner('role:sales', 'Sales Agents', 'role', 'Shared memory for outbound sales agents');

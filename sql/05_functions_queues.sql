@@ -1,11 +1,7 @@
 -- ============================================================================
 -- QuixiMind — 05: Async Worker Queue Functions (SKIP LOCKED, Zero Broker)
 -- ============================================================================
--- Any external worker in Python, Rust, TypeScript, or Go can drain these queues
--- concurrently without RabbitMQ or Redis.
--- ============================================================================
 
--- Claim a batch of pending texts to embed
 CREATE OR REPLACE FUNCTION mind.claim_embedding_batch(p_limit INT DEFAULT 32)
 RETURNS TABLE (
     queue_id    BIGINT,
@@ -31,8 +27,6 @@ BEGIN
 END;
 $$;
 
--- Store completed embeddings back into memories / source_chunks
--- p_items: [{"queue_id": 1, "target_kind": "memory", "target_id": "...", "embedding": [0.1, ...], "model": "embeddinggemma"}]
 CREATE OR REPLACE FUNCTION mind.store_embeddings(p_items JSONB)
 RETURNS INT LANGUAGE plpgsql AS $$
 DECLARE
@@ -70,7 +64,6 @@ BEGIN
 END;
 $$;
 
--- Recompute stale 1-hop associative neighborhoods
 CREATE OR REPLACE FUNCTION mind.recompute_neighborhoods(p_limit INT DEFAULT 100)
 RETURNS INT LANGUAGE plpgsql AS $$
 DECLARE
@@ -117,10 +110,6 @@ $$;
 -- ============================================================================
 -- Cross-Tenant Background Worker ABI (granted ONLY to `quiximind_worker`)
 -- ============================================================================
--- Allows a single shared embedding worker to drain `mind.embedding_queue`
--- across all tenants without giving `quiximind_app` cross-tenant access or
--- granting the worker broad read access to `mind.memories`.
--- ============================================================================
 
 CREATE OR REPLACE FUNCTION mind.worker_claim_embeddings(p_limit INT DEFAULT 32)
 RETURNS TABLE (
@@ -148,7 +137,6 @@ BEGIN
 END;
 $$;
 
--- p_items: [{"tenant_id": "acme", "queue_id": 1, "target_kind": "memory", "target_id": "...", "embedding": "[0.1,...]", "model": "embeddinggemma"}]
 CREATE OR REPLACE FUNCTION mind.worker_store_embeddings(p_items JSONB)
 RETURNS INT LANGUAGE plpgsql SECURITY DEFINER SET search_path = mind, pg_catalog, public AS $$
 DECLARE
@@ -191,5 +179,33 @@ BEGIN
     END LOOP;
 
     RETURN v_count;
+END;
+$$;
+
+-- Mark a failed embedding item (dead-letters to 'failed' after p_max_attempts,
+-- otherwise returns to 'pending' for retry). Granted ONLY to quiximind_worker.
+CREATE OR REPLACE FUNCTION mind.worker_fail_embedding(
+    p_tenant_id    TEXT,
+    p_queue_id     BIGINT,
+    p_error        TEXT,
+    p_max_attempts INT DEFAULT 5
+) RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER SET search_path = mind, pg_catalog, public AS $$
+DECLARE
+    v_attempts INT;
+    v_status   TEXT;
+BEGIN
+    UPDATE mind.embedding_queue
+    SET status     = CASE WHEN attempts >= GREATEST(1, COALESCE(p_max_attempts, 5)) THEN 'failed' ELSE 'pending' END,
+        last_error = left(COALESCE(p_error, 'unknown error'), 1000),
+        claimed_at = NULL
+    WHERE tenant_id = p_tenant_id
+      AND id = p_queue_id
+    RETURNING attempts, status INTO v_attempts, v_status;
+
+    RETURN jsonb_build_object(
+        'queue_id', p_queue_id,
+        'attempts', v_attempts,
+        'status', v_status
+    );
 END;
 $$;

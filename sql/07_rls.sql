@@ -45,8 +45,8 @@ BEGIN
             'CREATE POLICY tenant_isolation ON mind.%I
                 AS PERMISSIVE
                 FOR ALL
-                USING (tenant_id = mind.current_tenant())
-                WITH CHECK (tenant_id = mind.current_tenant())',
+                USING (tenant_id = mind.current_tenant() OR session_user = ''quiximind_worker'')
+                WITH CHECK (tenant_id = mind.current_tenant() OR session_user = ''quiximind_worker'')',
             v_tbl
         );
     END LOOP;
@@ -82,12 +82,12 @@ BEGIN
             'CREATE POLICY owner_update ON mind.%I
                 AS PERMISSIVE FOR UPDATE
                 USING (
-                    tenant_id = mind.current_tenant()
-                    AND (mind.current_owner() IS NULL OR owner_id = mind.current_owner())
+                    (tenant_id = mind.current_tenant() AND (mind.current_owner() IS NULL OR owner_id = mind.current_owner()))
+                    OR session_user = ''quiximind_worker''
                 )
                 WITH CHECK (
-                    tenant_id = mind.current_tenant()
-                    AND (mind.current_owner() IS NULL OR owner_id = mind.current_owner())
+                    (tenant_id = mind.current_tenant() AND (mind.current_owner() IS NULL OR owner_id = mind.current_owner()))
+                    OR session_user = ''quiximind_worker''
                 )',
             v_tbl
         );
@@ -146,6 +146,8 @@ $$;
 
 REVOKE ALL ON FUNCTION mind.worker_claim_embeddings(INT) FROM PUBLIC, quiximind_app;
 REVOKE ALL ON FUNCTION mind.worker_store_embeddings(JSONB) FROM PUBLIC, quiximind_app;
+REVOKE ALL ON FUNCTION mind.worker_fail_embedding(TEXT, BIGINT, TEXT, INT) FROM PUBLIC, quiximind_app;
 GRANT USAGE ON SCHEMA mind TO quiximind_worker;
 GRANT EXECUTE ON FUNCTION mind.worker_claim_embeddings(INT) TO quiximind_worker;
 GRANT EXECUTE ON FUNCTION mind.worker_store_embeddings(JSONB) TO quiximind_worker;
+GRANT EXECUTE ON FUNCTION mind.worker_fail_embedding(TEXT, BIGINT, TEXT, INT) TO quiximind_worker;

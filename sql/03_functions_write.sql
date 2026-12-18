@@ -169,6 +169,7 @@ DECLARE
     v_idx          INT := 0;
     v_chunks_count INT := 0;
 BEGIN
+    PERFORM mind.require_write_access(v_ns);
     v_content_hash := mind._sha256_hex(p_content);
 
     -- O(1) idempotent skip when content is unchanged (avoids re-embedding churn)
@@ -204,7 +205,10 @@ BEGIN
         updated_at   = now()
     RETURNING id INTO v_source_id;
 
-    -- Re-chunk by blank-line paragraphs (simple, deterministic, pure SQL)
+    -- Clean up orphaned embedding_queue rows for old chunks before replacing them
+    DELETE FROM mind.embedding_queue
+    WHERE target_kind = 'source_chunk'
+      AND target_id IN (SELECT id FROM mind.source_chunks WHERE source_id = v_source_id);
     DELETE FROM mind.source_chunks WHERE source_id = v_source_id;
 
     FOR v_chunk_text IN
@@ -274,6 +278,7 @@ BEGIN
     IF p_chunks IS NULL OR jsonb_typeof(p_chunks) <> 'array' THEN
         RAISE EXCEPTION 'p_chunks must be a JSONB array';
     END IF;
+    PERFORM mind.require_write_access(v_ns);
 
     v_content_hash := mind._sha256_hex(p_content);
 
@@ -313,6 +318,9 @@ BEGIN
         updated_at     = now()
     RETURNING id INTO v_source_id;
 
+    DELETE FROM mind.embedding_queue
+    WHERE target_kind = 'source_chunk'
+      AND target_id IN (SELECT id FROM mind.source_chunks WHERE source_id = v_source_id);
     DELETE FROM mind.source_chunks WHERE source_id = v_source_id;
 
     FOR v_item IN SELECT jsonb_array_elements(p_chunks) LOOP
@@ -403,6 +411,7 @@ BEGIN
     IF btrim(COALESCE(p_content, '')) = '' THEN
         RAISE EXCEPTION 'memory content cannot be empty';
     END IF;
+    PERFORM mind.require_write_access(COALESCE(p_namespace, 'default'));
 
     INSERT INTO mind.memories (
         namespace, type, title, content, aliases,
@@ -473,14 +482,22 @@ DECLARE
     v_reason         TEXT;
     v_event_type     TEXT;
     v_event_id       BIGINT;
+    v_updated_rows   INT := 0;
 BEGIN
     IF p_stance NOT IN ('supports', 'contradicts') THEN
         RAISE EXCEPTION 'invalid stance: % (expected supports or contradicts)', p_stance;
     END IF;
+    PERFORM mind.require_write_access();
 
     SELECT * INTO v_mem FROM mind.memories WHERE id = p_memory_id FOR UPDATE;
     IF NOT FOUND THEN
         RETURN jsonb_build_object('memory_id', p_memory_id, 'applied', FALSE, 'reason', 'not_found');
+    END IF;
+    PERFORM mind.require_write_access(v_mem.namespace);
+
+    -- Guard against owner_read seeing a shared memory that owner_update blocks
+    IF mind.current_owner() IS NOT NULL AND v_mem.owner_id IS DISTINCT FROM mind.current_owner() THEN
+        RETURN jsonb_build_object('memory_id', p_memory_id, 'applied', FALSE, 'reason', 'not_writable_by_owner');
     END IF;
 
     v_prior := v_mem.confidence;
@@ -506,6 +523,7 @@ BEGIN
                 source_refs = source_refs || jsonb_build_array(p_source),
                 updated_at  = now()
             WHERE id = p_memory_id;
+            GET DIAGNOSTICS v_updated_rows = ROW_COUNT;
         ELSE
             v_posterior := GREATEST(v_floor, v_prior - v_prior * v_contra_rate * v_evidence_trust);
             UPDATE mind.memories SET
@@ -513,6 +531,11 @@ BEGIN
                 contradicting_refs = contradicting_refs || jsonb_build_array(p_source),
                 updated_at         = now()
             WHERE id = p_memory_id;
+            GET DIAGNOSTICS v_updated_rows = ROW_COUNT;
+        END IF;
+
+        IF v_updated_rows = 0 THEN
+            RETURN jsonb_build_object('memory_id', p_memory_id, 'applied', FALSE, 'reason', 'not_writable_by_owner');
         END IF;
 
         v_applied := TRUE;
@@ -561,6 +584,7 @@ CREATE OR REPLACE FUNCTION mind.link(
 DECLARE
     v_edge_id UUID;
 BEGIN
+    PERFORM mind.require_write_access(COALESCE(p_namespace, 'default'));
     INSERT INTO mind.edges (namespace, src_type, src_id, rel_type, dst_type, dst_id, weight, properties)
     VALUES (
         COALESCE(p_namespace, 'default'),
@@ -598,6 +622,7 @@ DECLARE
     v_old mind.memories%ROWTYPE;
     v_sup_id UUID;
 BEGIN
+    PERFORM mind.require_write_access();
     SELECT * INTO v_old FROM mind.memories WHERE id = p_old_id FOR UPDATE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'memory % not found', p_old_id;
@@ -701,6 +726,7 @@ RETURNS JSONB LANGUAGE plpgsql AS $$
 DECLARE
     v_mem mind.memories%ROWTYPE;
 BEGIN
+    PERFORM mind.require_write_access();
     UPDATE mind.memories
     SET deleted_at = now(), updated_at = now()
     WHERE id = p_memory_id AND deleted_at IS NULL
@@ -724,6 +750,7 @@ RETURNS JSONB LANGUAGE plpgsql AS $$
 DECLARE
     v_mem mind.memories%ROWTYPE;
 BEGIN
+    PERFORM mind.require_write_access();
     UPDATE mind.memories
     SET deleted_at = NULL, updated_at = now()
     WHERE id = p_memory_id AND deleted_at IS NOT NULL
@@ -747,6 +774,7 @@ RETURNS JSONB LANGUAGE plpgsql AS $$
 DECLARE
     v_ns TEXT;
 BEGIN
+    PERFORM mind.require_write_access();
     IF p_confirm_id IS DISTINCT FROM p_memory_id::text THEN
         RAISE EXCEPTION 'purge requires p_confirm_id to exactly match memory_id (%)', p_memory_id;
     END IF;
@@ -756,6 +784,7 @@ BEGIN
         RETURN jsonb_build_object('memory_id', p_memory_id, 'purged', FALSE, 'reason', 'not_found');
     END IF;
 
+    DELETE FROM mind.embedding_queue WHERE target_kind = 'memory' AND target_id = p_memory_id;
     DELETE FROM mind.edges WHERE (src_type = 'memory' AND src_id = p_memory_id::text) OR (dst_type = 'memory' AND dst_id = p_memory_id::text);
     DELETE FROM mind.memories WHERE id = p_memory_id;
 

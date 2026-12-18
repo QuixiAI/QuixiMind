@@ -104,6 +104,7 @@ start_docker() {
     docker run -d \
       --name "$CONTAINER_NAME" \
       --restart unless-stopped \
+      -e "POSTGRES_PASSWORD=${QUIXIMIND_PASSWORD:-quiximind}" \
       -p "127.0.0.1:${PORT}:5432" \
       -v "${VOLUME_NAME}:/var/lib/postgresql/data" \
       "$IMAGE" >/dev/null

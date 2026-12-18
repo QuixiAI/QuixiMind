@@ -36,13 +36,23 @@ async function drainOnce(): Promise<number> {
   `;
   if (rows.length === 0) return 0;
 
-  const vectors = await embedTexts(
-    rows.map((r) => r.content),
-    "search_document",
-    embedCfg
-  );
-  if (!vectors || vectors.length !== rows.length) {
-    throw new Error(`embedding count mismatch: expected ${rows.length}, got ${vectors?.length ?? 0}`);
+  let vectors: number[][] | null = null;
+  try {
+    vectors = await embedTexts(
+      rows.map((r) => r.content),
+      "search_document",
+      embedCfg
+    );
+    if (!vectors || vectors.length !== rows.length) {
+      throw new Error(`embedding count mismatch: expected ${rows.length}, got ${vectors?.length ?? 0}`);
+    }
+  } catch (err) {
+    for (const row of rows) {
+      await sql`
+        SELECT mind.worker_fail_embedding(${row.tenant_id}, ${Number(row.queue_id)}, ${String(err)}, 5)
+      `;
+    }
+    throw err;
   }
 
   const payload = rows.map((row, idx) => ({

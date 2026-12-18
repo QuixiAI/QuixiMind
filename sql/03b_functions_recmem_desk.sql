@@ -39,6 +39,7 @@ BEGIN
     IF NULLIF(btrim(COALESCE(p_content, '')), '') IS NULL THEN
         RAISE EXCEPTION 'p_content cannot be empty';
     END IF;
+    PERFORM mind.require_write_access(v_ns);
 
     -- Ensure the session source exists and lock it FOR UPDATE so concurrent
     -- appends to the same session_id serialize cleanly on chunk_index
@@ -134,7 +135,7 @@ BEGIN
         FOREACH v_cid IN ARRAY p_chunk_ids LOOP
             INSERT INTO mind.desk_items (session_id, target_kind, source_chunk_id, pinned, note, expires_at)
             VALUES (btrim(p_session_id), 'source_chunk', v_cid, COALESCE(p_pinned, FALSE), COALESCE(p_note, ''), v_expires)
-            ON CONFLICT (tenant_id, session_id, source_chunk_id) WHERE source_chunk_id IS NOT NULL
+            ON CONFLICT (tenant_id, owner_id, session_id, source_chunk_id) WHERE source_chunk_id IS NOT NULL
             DO UPDATE SET
                 pinned           = mind.desk_items.pinned OR EXCLUDED.pinned,
                 note             = CASE WHEN EXCLUDED.note <> '' THEN EXCLUDED.note ELSE mind.desk_items.note END,
@@ -148,7 +149,7 @@ BEGIN
         FOREACH v_mid IN ARRAY p_memory_ids LOOP
             INSERT INTO mind.desk_items (session_id, target_kind, memory_id, pinned, note, expires_at)
             VALUES (btrim(p_session_id), 'memory', v_mid, COALESCE(p_pinned, FALSE), COALESCE(p_note, ''), v_expires)
-            ON CONFLICT (tenant_id, session_id, memory_id) WHERE memory_id IS NOT NULL
+            ON CONFLICT (tenant_id, owner_id, session_id, memory_id) WHERE memory_id IS NOT NULL
             DO UPDATE SET
                 pinned           = mind.desk_items.pinned OR EXCLUDED.pinned,
                 note             = CASE WHEN EXCLUDED.note <> '' THEN EXCLUDED.note ELSE mind.desk_items.note END,
@@ -334,6 +335,7 @@ BEGIN
     IF p_chunk_ids IS NULL OR array_length(p_chunk_ids, 1) IS NULL THEN
         RAISE EXCEPTION 'p_chunk_ids cannot be empty';
     END IF;
+    PERFORM mind.require_write_access(COALESCE(p_namespace, 'default'));
 
     -- Lock target chunks in deterministic UUID order (deadlock-free) so
     -- concurrent agents/workers cannot double-promote the same chunks.

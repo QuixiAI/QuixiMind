@@ -1,16 +1,11 @@
 -- ============================================================================
 -- QuixiMind — 01b: Team Principals, Per-Member ACLs & OAuth Bearer Tokens
 -- ============================================================================
--- Every table carries `tenant_id` and is protected by forced RLS (sql/07_rls.sql).
--- When `mind.current_principal()` is NULL (local single-user / tenant-owner mode),
--- `mind.can_access_*` returns TRUE so local workflows remain zero-friction.
--- When a principal IS bound via `mind.set_context(tenant, principal)` or OAuth,
--- namespace and URI-prefix ACLs are strictly enforced inside SQL.
--- ============================================================================
 
 CREATE TABLE IF NOT EXISTS mind.principals (
     id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id           TEXT NOT NULL DEFAULT mind.current_tenant(),
+    owner_id            TEXT, -- NULL = org-wide/shared access; non-NULL = pinned to that owner
     subject             TEXT NOT NULL,
     role                TEXT NOT NULL DEFAULT 'writer'
                         CHECK (role IN ('admin', 'writer', 'reader')),
@@ -111,8 +106,61 @@ BEGIN
 END;
 $$;
 
+-- Enforce write permission (rejects role='reader' and disallowed namespaces)
+CREATE OR REPLACE FUNCTION mind.require_write_access(p_namespace TEXT DEFAULT NULL)
+RETURNS VOID LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_pid UUID := mind.current_principal();
+    v_p   mind.principals%ROWTYPE;
+BEGIN
+    IF v_pid IS NULL THEN
+        RETURN; -- local / tenant-owner mode
+    END IF;
+
+    SELECT * INTO v_p
+    FROM mind.principals
+    WHERE tenant_id = mind.current_tenant()
+      AND id = v_pid
+      AND active = TRUE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'principal % is inactive or not found', v_pid USING ERRCODE = '42501';
+    END IF;
+
+    IF v_p.role = 'reader' THEN
+        RAISE EXCEPTION 'reader principal cannot perform write operations' USING ERRCODE = '42501';
+    END IF;
+
+    IF p_namespace IS NOT NULL AND NOT mind.can_access_namespace(p_namespace) THEN
+        RAISE EXCEPTION 'principal is not permitted to write to namespace %', p_namespace USING ERRCODE = '42501';
+    END IF;
+END;
+$$;
+
+-- Enforce admin permission for token/principal administration
+CREATE OR REPLACE FUNCTION mind.require_admin()
+RETURNS VOID LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_pid  UUID := mind.current_principal();
+    v_role TEXT;
+BEGIN
+    IF v_pid IS NULL THEN
+        RETURN; -- local / tenant-owner mode
+    END IF;
+
+    SELECT role INTO v_role
+    FROM mind.principals
+    WHERE tenant_id = mind.current_tenant()
+      AND id = v_pid
+      AND active = TRUE;
+
+    IF v_role IS DISTINCT FROM 'admin' THEN
+        RAISE EXCEPTION 'admin role required for token management' USING ERRCODE = '42501';
+    END IF;
+END;
+$$;
+
 -- Mint a principal (upsert) and a bearer token, returning the raw token ONCE.
--- Only the SHA-256 hash is stored in mind.oauth_tokens.
 CREATE OR REPLACE FUNCTION mind.mint_token(
     p_subject             TEXT,
     p_role                TEXT DEFAULT 'writer',
@@ -120,10 +168,12 @@ CREATE OR REPLACE FUNCTION mind.mint_token(
     p_denied_uri_prefixes TEXT[] DEFAULT '{}',
     p_scopes              TEXT[] DEFAULT ARRAY['read', 'write'],
     p_ttl_hours           INT DEFAULT 720,
-    p_label               TEXT DEFAULT ''
+    p_label               TEXT DEFAULT '',
+    p_owner_id            TEXT DEFAULT NULL
 ) RETURNS JSONB LANGUAGE plpgsql AS $$
 DECLARE
     v_tenant       TEXT := mind.current_tenant();
+    v_owner        TEXT := NULLIF(btrim(COALESCE(p_owner_id, '')), '');
     v_principal_id UUID;
     v_raw_token    TEXT;
     v_token_hash   TEXT;
@@ -133,10 +183,12 @@ BEGIN
     IF v_tenant IS NULL THEN
         RAISE EXCEPTION 'mind.tenant_id must be set before minting tokens';
     END IF;
+    PERFORM mind.require_admin();
 
-    INSERT INTO mind.principals (tenant_id, subject, role, allowed_namespaces, denied_uri_prefixes, active)
-    VALUES (v_tenant, p_subject, p_role, COALESCE(p_allowed_namespaces, ARRAY['*']), COALESCE(p_denied_uri_prefixes, '{}'), TRUE)
+    INSERT INTO mind.principals (tenant_id, owner_id, subject, role, allowed_namespaces, denied_uri_prefixes, active)
+    VALUES (v_tenant, v_owner, p_subject, p_role, COALESCE(p_allowed_namespaces, ARRAY['*']), COALESCE(p_denied_uri_prefixes, '{}'), TRUE)
     ON CONFLICT (tenant_id, subject) DO UPDATE SET
+        owner_id            = EXCLUDED.owner_id,
         role                = EXCLUDED.role,
         allowed_namespaces  = EXCLUDED.allowed_namespaces,
         denied_uri_prefixes = EXCLUDED.denied_uri_prefixes,
@@ -144,7 +196,6 @@ BEGIN
         updated_at          = now()
     RETURNING id INTO v_principal_id;
 
-    -- High-entropy bearer token built from two v4 UUIDs + clock entropy, SHA-256 hashed
     v_raw_token := 'qm_' || mind._sha256_hex(
         gen_random_uuid()::text || ':' || gen_random_uuid()::text || ':' || clock_timestamp()::text
     );
@@ -162,6 +213,7 @@ BEGIN
         'token_id', v_token_id,
         'tenant_id', v_tenant,
         'principal_id', v_principal_id,
+        'owner_id', v_owner,
         'subject', p_subject,
         'role', p_role,
         'scopes', p_scopes,
@@ -175,6 +227,7 @@ RETURNS BOOLEAN LANGUAGE plpgsql AS $$
 DECLARE
     v_rows INT;
 BEGIN
+    PERFORM mind.require_admin();
     UPDATE mind.oauth_tokens
     SET revoked_at = now()
     WHERE id = p_token_id AND revoked_at IS NULL;
@@ -183,8 +236,7 @@ BEGIN
 END;
 $$;
 
--- Authenticate a raw Bearer token across tenants (SECURITY DEFINER so the HTTP
--- gateway can resolve tenant_id + principal_id before binding `mind.set_context`).
+-- Authenticate a raw Bearer token across tenants (SECURITY DEFINER)
 CREATE OR REPLACE FUNCTION mind.authenticate_token(p_raw_token TEXT)
 RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER SET search_path = mind, pg_catalog, public AS $$
 DECLARE
@@ -204,6 +256,7 @@ BEGIN
         t.scopes,
         t.expires_at,
         t.revoked_at,
+        p.owner_id,
         p.subject,
         p.role,
         p.allowed_namespaces,
@@ -233,6 +286,7 @@ BEGIN
         'authenticated', TRUE,
         'tenant_id', v_rec.tenant_id,
         'principal_id', v_rec.principal_id,
+        'owner_id', v_rec.owner_id,
         'subject', v_rec.subject,
         'role', v_rec.role,
         'scopes', v_rec.scopes,

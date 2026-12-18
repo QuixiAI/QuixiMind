@@ -90,8 +90,8 @@ CREATE TABLE IF NOT EXISTS mind.source_chunks (
     search_vector         TSVECTOR GENERATED ALWAYS AS (
                               to_tsvector('english', COALESCE(symbol_name, '') || ' ' || content)
                           ) STORED,
-    embedding             vector(768),
-    embedding_multimodal  vector(1024),
+    embedding             vector(768) CHECK (embedding IS NULL OR vector_norm(embedding) > 0),
+    embedding_multimodal  vector(1024) CHECK (embedding_multimodal IS NULL OR vector_norm(embedding_multimodal) > 0),
     embedding_model       TEXT,
     embedding_status      TEXT NOT NULL DEFAULT 'pending'
                           CHECK (embedding_status IN ('pending', 'in_progress', 'embedded', 'failed', 'skipped')),
@@ -121,7 +121,7 @@ CREATE TABLE IF NOT EXISTS mind.memories (
                           ) STORED,
 
     -- Optional pgvector embedding (NULL = keyless lexical+graph mode works cleanly)
-    embedding             vector(768),
+    embedding             vector(768) CHECK (embedding IS NULL OR vector_norm(embedding) > 0),
     embedding_model       TEXT,
     embedding_status      TEXT NOT NULL DEFAULT 'pending'
                           CHECK (embedding_status IN ('pending', 'in_progress', 'embedded', 'failed', 'skipped')),

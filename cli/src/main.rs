@@ -1,7 +1,54 @@
 use clap::{Parser, Subcommand};
+use rustls::ClientConfig;
 use serde_json::{json, Value};
+use std::sync::Arc;
 use tokio_postgres::NoTls;
+use tokio_postgres_rustls::MakeRustlsConnect;
 use uuid::Uuid;
+
+fn needs_tls(dsn: &str) -> bool {
+    let lower = dsn.to_lowercase();
+    if lower.contains("sslmode=disable") {
+        return false;
+    }
+    if lower.contains("sslmode=require")
+        || lower.contains("sslmode=verify-ca")
+        || lower.contains("sslmode=verify-full")
+    {
+        return true;
+    }
+    // Auto-enable TLS for non-loopback hosts (Supabase, Neon, RDS, etc.)
+    !(lower.contains("127.0.0.1") || lower.contains("localhost") || lower.contains("::1"))
+}
+
+async fn connect_pg(dsn: &str) -> Result<tokio_postgres::Client, Box<dyn std::error::Error>> {
+    if needs_tls(dsn) {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+        let tls = MakeRustlsConnect::new(config);
+        let (client, connection) = tokio_postgres::connect(dsn, tls).await?;
+        tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                eprintln!("postgres tls connection error: {e}");
+            }
+        });
+        Ok(client)
+    } else {
+        let (client, connection) = tokio_postgres::connect(dsn, NoTls).await?;
+        tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                eprintln!("postgres connection error: {e}");
+            }
+        });
+        Ok(client)
+    }
+}
 
 const EMBEDDED_SQL: &[(&str, &str)] = &[
     ("00_extensions_and_schema.sql", include_str!("../../sql/00_extensions_and_schema.sql")),
@@ -170,6 +217,60 @@ enum Commands {
         denied_prefixes: Vec<String>,
         #[arg(long, default_value_t = 720)]
         ttl_hours: i32,
+        /// Optional owner_id to pin this principal to (omit for org-wide access)
+        #[arg(long = "owner-id")]
+        owner_id: Option<String>,
+    },
+    /// Soft-delete a memory (72h recovery window)
+    Forget {
+        memory_id: Uuid,
+        #[arg(long, default_value = "user_requested")]
+        reason: String,
+    },
+    /// Restore a soft-deleted memory
+    Restore { memory_id: Uuid },
+    /// Permanently purge a memory (requires passing --confirm <uuid>)
+    Purge {
+        memory_id: Uuid,
+        #[arg(long)]
+        confirm: String,
+    },
+    /// Compress older memories into a lossy summary with a fidelity receipt
+    Compress {
+        #[arg(long = "id", required = true)]
+        memory_ids: Vec<Uuid>,
+        summary: String,
+        #[arg(long, default_value_t = 0.75)]
+        fidelity: f64,
+        #[arg(long, default_value = "default")]
+        namespace: String,
+    },
+    /// Point-in-time bitemporal memory snapshot (ISO-8601 timestamp)
+    AsOf {
+        timestamp: String,
+        #[arg(long, default_value_t = 50)]
+        limit: i32,
+        #[arg(long, default_value = "default")]
+        namespace: String,
+    },
+    /// List active CONTRADICTS pairs
+    Conflicts {
+        #[arg(long, default_value = "default")]
+        namespace: String,
+    },
+    /// Promote recurring turns/chunks from Layer 1 into a durable Layer 2 memory
+    Promote {
+        #[arg(long = "chunk", required = true)]
+        chunk_ids: Vec<Uuid>,
+        summary: String,
+        #[arg(long, default_value = "semantic")]
+        r#type: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long, default_value_t = 0.70)]
+        confidence: f64,
+        #[arg(long, default_value = "default")]
+        namespace: String,
     },
     /// Initialize or update the mind.* SQL schema on any PostgreSQL database (Supabase, Neon, RDS, local)
     InitDb {
@@ -215,12 +316,7 @@ enum Commands {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
-    let (client, connection) = tokio_postgres::connect(&cli.database_url, NoTls).await?;
-    tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            eprintln!("postgres connection error: {e}");
-        }
-    });
+    let client = connect_pg(&cli.database_url).await?;
 
     // Handle init-db before binding mind.set_context (schema may not exist yet)
     if let Commands::InitDb { skip_rls_roles } = cli.command {
@@ -437,17 +533,86 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             allowed_namespaces,
             denied_prefixes,
             ttl_hours,
+            owner_id,
         } => {
             let row = client
                 .query_one(
-                    "SELECT mind.mint_token($1, $2, $3, $4, ARRAY['read','write'], $5)",
+                    "SELECT mind.mint_token($1, $2, $3, $4, ARRAY['read','write'], $5, '', $6)",
                     &[
                         &subject,
                         &role,
                         &allowed_namespaces,
                         &denied_prefixes,
                         &ttl_hours,
+                        &owner_id,
                     ],
+                )
+                .await?;
+            row.get(0)
+        }
+        Commands::Forget { memory_id, reason } => {
+            let row = client
+                .query_one("SELECT mind.forget($1, $2, 'qm-cli')", &[&memory_id, &reason])
+                .await?;
+            row.get(0)
+        }
+        Commands::Restore { memory_id } => {
+            let row = client
+                .query_one("SELECT mind.restore($1, 'qm-cli')", &[&memory_id])
+                .await?;
+            row.get(0)
+        }
+        Commands::Purge { memory_id, confirm } => {
+            let row = client
+                .query_one("SELECT mind.purge($1, $2, 'qm-cli')", &[&memory_id, &confirm])
+                .await?;
+            row.get(0)
+        }
+        Commands::Compress {
+            memory_ids,
+            summary,
+            fidelity,
+            namespace,
+        } => {
+            let row = client
+                .query_one(
+                    "SELECT mind.compress_memories($1, $2, $3, $4, 'qm-cli')",
+                    &[&memory_ids, &summary, &fidelity, &namespace],
+                )
+                .await?;
+            row.get(0)
+        }
+        Commands::AsOf {
+            timestamp,
+            limit,
+            namespace,
+        } => {
+            let row = client
+                .query_one(
+                    "SELECT mind.as_of($1::text::timestamptz, $2, $3)",
+                    &[&timestamp, &namespace, &limit],
+                )
+                .await?;
+            row.get(0)
+        }
+        Commands::Conflicts { namespace } => {
+            let row = client
+                .query_one("SELECT mind.find_conflicts($1)", &[&namespace])
+                .await?;
+            row.get(0)
+        }
+        Commands::Promote {
+            chunk_ids,
+            summary,
+            r#type,
+            title,
+            confidence,
+            namespace,
+        } => {
+            let row = client
+                .query_one(
+                    "SELECT mind.promote_chunks($1, $2, $3::text::mind.memory_type, $4, $5, $6, NULL, 'qm-cli')",
+                    &[&chunk_ids, &summary, &r#type, &title, &confidence, &namespace],
                 )
                 .await?;
             row.get(0)

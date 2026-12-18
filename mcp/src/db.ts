@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -35,24 +36,39 @@ export interface MindDb {
 const SQL_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../../sql");
 
 async function initPgliteSchema(pg: PGlite): Promise<void> {
-  const check = await pg.query<{ exists: boolean }>(
-    `SELECT EXISTS (
-       SELECT 1 FROM information_schema.tables
-       WHERE table_schema = 'mind' AND table_name = 'memories'
-     ) AS exists`
-  );
-  if (check.rows[0]?.exists) return;
-
   const files = (await readdir(SQL_DIR))
-    .filter((f) => f.endsWith(".sql"))
+    .filter((f) => f.endsWith(".sql") && f !== "07_rls.sql")
     .sort();
 
+  const contents: Array<{ file: string; sql: string }> = [];
+  const hasher = createHash("sha256");
   for (const file of files) {
-    // Skip role creation / GRANTs on single-user embedded PGLite; keep RLS policies
-    if (file === "07_rls.sql") continue;
     const sqlText = await readFile(join(SQL_DIR, file), "utf8");
-    await pg.exec(sqlText);
+    hasher.update(file).update("\0").update(sqlText).update("\0");
+    contents.push({ file, sql: sqlText });
   }
+  const desiredHash = hasher.digest("hex");
+
+  // Check if schema is already up to date with the exact SQL bundle hash
+  try {
+    const existing = await pg.query<{ val: string }>(
+      `SELECT value #>> '{}' AS val FROM mind.config WHERE tenant_id = 'default' AND key = 'pglite.schema_hash'`
+    );
+    if (existing.rows[0]?.val === desiredHash) return;
+  } catch {
+    // mind.config does not exist yet — fresh DB
+  }
+
+  for (const item of contents) {
+    await pg.exec(item.sql);
+  }
+
+  await pg.query(
+    `INSERT INTO mind.config (tenant_id, key, value, description)
+     VALUES ('default', 'pglite.schema_hash', to_jsonb($1::text), 'Auto-migration hash for embedded PGLite')
+     ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+    [desiredHash]
+  );
 }
 
 export async function openMindDb(): Promise<MindDb> {
@@ -70,13 +86,15 @@ export async function openMindDb(): Promise<MindDb> {
         tenantId: string,
         principalId: string | null,
         fn: (tx: QueryRunner) => Promise<T>,
-        ownerId: string | null = null
+        ownerId?: string | null
       ): Promise<T> {
+        const resolvedOwner =
+          ownerId === undefined ? process.env.QUIXIMIND_OWNER_ID?.trim() || null : ownerId;
         return (await sql.begin(async (tx) => {
           await tx.unsafe("SELECT mind.set_context($1, $2::uuid, true, $3)", [
             tenantId,
             principalId,
-            ownerId,
+            resolvedOwner,
           ] as never[]);
           const runner: QueryRunner = {
             query: async <R = Record<string, unknown>>(q: string, p: unknown[] = []) =>
@@ -115,13 +133,15 @@ export async function openMindDb(): Promise<MindDb> {
       tenantId: string,
       principalId: string | null,
       fn: (tx: QueryRunner) => Promise<T>,
-      ownerId: string | null = null
+      ownerId?: string | null
     ): Promise<T> {
+      const resolvedOwner =
+        ownerId === undefined ? process.env.QUIXIMIND_OWNER_ID?.trim() || null : ownerId;
       return pg.transaction(async (tx) => {
         await tx.query("SELECT mind.set_context($1, $2::uuid, true, $3)", [
           tenantId,
           principalId,
-          ownerId,
+          resolvedOwner,
         ]);
         const runner: QueryRunner = {
           query: async <R = Record<string, unknown>>(q: string, p: unknown[] = []) => {

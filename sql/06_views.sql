@@ -5,7 +5,8 @@
 CREATE OR REPLACE VIEW mind.active_memories
 WITH (security_invoker = true) AS
 SELECT
-    id, tenant_id, namespace, type, title, content, aliases,
+    id, tenant_id, owner_id, (owner_id IS NULL) AS shared,
+    namespace, type, title, content, aliases,
     confidence, importance, trust, fidelity,
     mind.calculate_strength(importance, decay_rate, reinforcement_count, last_reinforced_at, created_at) AS strength,
     valid_from, valid_until, created_at, updated_at
@@ -33,7 +34,8 @@ CREATE OR REPLACE VIEW mind.health
 WITH (security_invoker = true) AS
 SELECT
     mind.current_tenant() AS tenant_id,
-    COALESCE((SELECT value #>> '{}' FROM mind.config WHERE tenant_id = mind.current_tenant() AND key = 'schema.version'), '0.2.0') AS schema_version,
+    mind.current_owner() AS owner_id,
+    COALESCE((SELECT value #>> '{}' FROM mind.config WHERE tenant_id = mind.current_tenant() AND key = 'schema.version'), '0.3.0') AS schema_version,
     (SELECT count(*) FROM mind.sources WHERE deleted_at IS NULL) AS sources,
     (SELECT count(*) FROM mind.memories WHERE status = 'active' AND deleted_at IS NULL) AS active_memories,
     (SELECT count(*) FROM mind.edges) AS edges,

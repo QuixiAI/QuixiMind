@@ -56,6 +56,7 @@ try {
 if ($Docker) {
     Write-Host "Starting $Image on 127.0.0.1:${Port} -> 5432..."
     docker run -d --name quiximind --restart unless-stopped `
+        -e "POSTGRES_PASSWORD=quiximind" `
         -p "127.0.0.1:${Port}:5432" `
         -v quiximind_data:/var/lib/postgresql/data `
         $Image | Out-Null
