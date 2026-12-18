@@ -40,6 +40,8 @@ class QuixiMind(MemoryProvider):
         self.stopping = threading.Event()
         self.failed = 0
         self.cfg = {}
+        self.speculative = threading.Lock()
+        self.rewritten = None
 
     def get_config_schema(self):
         return [{"key": k, "description": desc, "default": default, "type": typ} for k, desc, default, typ in [
@@ -121,6 +123,7 @@ class QuixiMind(MemoryProvider):
     def on_session_switch(self, new_session_id, *, parent_session_id="", reset=False, rewound=False, **kw):
         continuation = bool(parent_session_id and not reset and not rewound and
                             parent_session_id == getattr(self, "session", None) and kw.get("reason") == "compression")
+        self.rewritten = None
         self.session = new_session_id
         self.parent = parent_session_id if continuation else None
         self.root = self.root if continuation else new_session_id
@@ -157,14 +160,38 @@ class QuixiMind(MemoryProvider):
         except Exception:
             return '{"error":"unavailable"}'
 
+    def queue_prefetch(self, query, *, session_id=""):
+        sid = session_id or self.session
+        if (not self.private or sid != self.session or not query or is_trivial_prompt(query)
+                or unsafe.search(query) or self.stopping.is_set() or not self.speculative.acquire(False)):
+            return
+        def prepare():
+            try:
+                if self.jobs.unfinished_tasks or sid != self.session or not self.private:
+                    return
+                self.bridge.call("prefetch", query=query[:8000], session_id=sid)
+                if (self.cfg.get("rewrite") and re.search(r"\b(it|they|that|before|earlier|them|there)\b",query,re.I)
+                    and not re.search(r'["`/\d_]|::',query) and self.private and sid == self.session):
+                    from plugins.memory.query_rewrite import rewrite_memory_query
+                    rewrite = rewrite_memory_query(query[:2000])
+                    if rewrite and not unsafe.search(rewrite):
+                        self.rewritten = (sid,digest(query),rewrite[:512])
+            except Exception:
+                pass  # Speculation has no delivery or write obligations.
+            finally:
+                self.speculative.release()
+        spawn_context_thread(target=prepare,name="quiximind-prefetch").start()
+
     def prefetch(self, query, *, session_id=""):
         self.status = None
         if not self.private or (session_id and session_id != self.session) or is_trivial_prompt(query) or unsafe.search(query):
             return ""
         sid = self.session
+        prior = self.rewritten
+        extra = {"rewrite":prior[2]} if prior and prior[:2]==(sid,digest(query)) else {}
         result = []
         def fetch():
-            result.append(self.bridge.call("context", query=query[:8000], preferences=False, session_id=sid))
+            result.append(self.bridge.call("context", query=query[:8000], preferences=False, session_id=sid, **extra))
         self._enqueue(fetch)
         # Bound the host wait even on a cold model download.
         done = threading.Event()

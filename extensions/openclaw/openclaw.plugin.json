@@ -22,6 +22,7 @@
       "tokenEnv": {
         "type": "string"
       },
+      "rewrite": {"type":"boolean","default":false},
       "autoRecall": {
         "type": "boolean",
         "default": true

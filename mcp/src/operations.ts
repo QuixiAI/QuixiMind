@@ -1,3 +1,4 @@
+import {prepareQuery} from "./prefetch";
 import { provider, providerRequest } from "./provider";
 import { realpathSync } from "node:fs";
 import { digest, projectId, roots } from "./projects";
@@ -27,8 +28,9 @@ const fact = z.object({
     .max(12)
     .default([]),
 });
-const sqlActions = {sessions:"session_search",profile:"profile_action",memory:"memory_action"} as const;
+const sqlActions = {prefetch:"prefetch",sessions:"session_search",profile:"profile_action",memory:"memory_action"} as const;
 export const operations = {
+  prefetch:z.object({...scope,query:z.string().min(1).max(8000)}),
   sessions:z.object({...scope,action:z.enum(["browse","discover","search","read","scroll"]).default("browse"),
     speaker:z.enum(["user","assistant"]).optional(),participant_id:z.string().optional(),root_session_id:z.string().optional(),
     exclude_session_ids:z.array(z.string()).optional(),after:z.string().datetime({offset:true}).optional(),before:z.string().datetime({offset:true}).optional(),
@@ -70,6 +72,7 @@ export const operations = {
     limit: z.number().int().min(1).max(32).optional(),
     token_budget: z.number().int().min(0).max(16000).optional(),
     mmr: z.boolean().optional(),
+    rewrite:z.string().trim().max(512).optional(),
     preferences:z.boolean().optional(),
     seen_ids: z.array(z.string()).max(500).optional(),
     seen_uris: z.array(z.string()).max(500).optional(),
@@ -85,6 +88,12 @@ export async function operate(
   action: keyof typeof operations,
   input: unknown,
 ) {
+  const cacheScope=(a:{namespace:string;project_id?:string;session_id?:string})=>[tenant,principal,owner,a.namespace,a.project_id,a.session_id];
+  if(action==="prefetch"){
+    const a=operations.prefetch.parse(input);
+    const {vector,hit}=await prepareQuery(cacheScope(a),a.query,cfg,true);
+    return {prepared:!!vector,hit};
+  }
   if(Object.hasOwn(sqlActions,action)){
     const data=operations[action].parse(input);
     if(action==="sessions" && "action" in data){
@@ -118,13 +127,17 @@ export async function operate(
     );
   }
   const text = "action" in args && args.action === "create" ? args.message : args.query;
-  const vec = text
+  const start=performance.now();
+  const preparation=action==="context" && text ? await prepareQuery(cacheScope(args),text,cfg):null;
+  const vec = preparation?preparation.vector:text
     ? await tryEmbedOne(
         text,
         "action" in args && args.action === "create" ? "search_document" : "search_query",
         cfg,
       )
     : null;
+  const rewrite="rewrite" in args && args.rewrite && args.rewrite!==text ? args.rewrite:null;
+  const rewrite_vector=rewrite?await tryEmbedOne(rewrite,"search_query",cfg):null;
   return db.withContext(
     tenant,
     principal,
@@ -140,9 +153,10 @@ export async function operate(
       const [row] = await tx.query("SELECT mind.context($1,$2::vector,$3::text::jsonb) result", [
         args.query,
         vec,
-        JSON.stringify(args),
+        JSON.stringify({...args,rewrite,rewrite_vector}),
       ]);
-      return row.result;
+      return {...row.result as object,diagnostics:{latency_ms:Math.round(performance.now()-start),prefetch_hit:preparation?.hit??false,
+        rewritten:!!rewrite,lexical_fallback:!vec}};
     },
     owner,
   );

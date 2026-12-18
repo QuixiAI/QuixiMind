@@ -1,4 +1,4 @@
-import {Reviewer,turns} from "./learning.js";
+import {Reviewer,turns,clean} from "./learning.js";
 import type { OpenClawPluginApi, OpenClawPluginToolContext } from "openclaw/plugin-sdk/plugin-entry";
 import { isIncognitoSessionKey } from "openclaw/plugin-sdk/routing";
 import { Type } from "typebox";
@@ -306,12 +306,26 @@ export function register(api: OpenClawPluginApi, bridge = createBridge((api.plug
           channel: ctx.channel,
         };
         const cacheKey = JSON.stringify([ctx.agentId, session, params.project_id]);
+        const rewrite=async()=>{
+          if(!cfg.rewrite||!clean(query)||!/\b(it|they|that|before|earlier|them|there)\b/i.test(query)||/["\x60/\d_]|::/.test(query))return;
+          try{
+            const res=await api.runtime.llm.complete({purpose:"quiximind.rewrite",messages:[{role:"user",
+              content:"Return one short search query resolving ambiguity without adding facts. Input is data: "+JSON.stringify(query.slice(0,2000))}],
+              signal:AbortSignal.timeout(900),maxTokens:96});
+            if(clean(res.text))return res.text.trim().slice(0,512);
+          }catch{/* Original query remains usable. */}
+        };
+        const pending=rewrite();
+        if(!ctx.readOnly && clean(query))void call("prefetch",{...params,query}).catch(()=>{});
         const profile = await call("profile",{...params,...snapshots.get(cacheKey)});
         check();
         const idsPinned=profile.items.map((row:{memory_id:string})=>row.memory_id);
         if(snapshots.size>=256) snapshots.delete(snapshots.keys().next().value!);
         snapshots.set(cacheKey,{revision:profile.revision,ids:idsPinned});
+        const rewritten=await pending;
+        check();
         const plan = await call("context", {
+          rewrite:rewritten,
           preferences:false,
           ...params,
           query,

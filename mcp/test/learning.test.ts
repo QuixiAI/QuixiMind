@@ -73,3 +73,8 @@ test("archive lookup, replay, distinct repeats and lineage",()=>withTestDb(async
  expect((await search({action:"scroll",session_id:"next",anchor:1,limit:1})).items[0].chunk_index).toBe(1);
  expect((await search({project_id:"different"})).count).toBe(0);
 }));
+test("rewrite adds hits without replacing the original query",()=>withTestDb(async tx=>{
+ await tx.query("SELECT mind.remember('Cerulean lake'),mind.remember('Chartreuse river')");
+ const result=await run(tx,`mind.context('Cerulean lake',null,'{"rewrite":"Chartreuse river"}')`);
+ expect(result.items.map((i:any)=>i.content).sort()).toEqual(["Cerulean lake","Chartreuse river"]);
+}));

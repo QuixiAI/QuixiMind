@@ -56,6 +56,11 @@ BEGIN
         END LOOP;
     END IF;
     pool := pool || (mind.recall(query,embedding,params)->'results') || (mind.search_sources(query,embedding,params)->'results');
+    -- Rewrites supplement retrieval only. Never match reminders against generated text.
+    IF nullif(trim(opts->>'rewrite'),'') IS NOT NULL AND opts->>'rewrite'<>query AND mind.screen(opts->>'rewrite') IS NULL THEN
+        pool := pool || (mind.recall(opts->>'rewrite',(opts->>'rewrite_vector')::vector,params)->'results')
+                     || (mind.search_sources(opts->>'rewrite',(opts->>'rewrite_vector')::vector,params)->'results');
+    END IF;
     FOR h IN SELECT value FROM jsonb_array_elements(mind.diversify(pool,100,coalesce((opts->>'mmr')::boolean,true))) LOOP
         EXIT WHEN jsonb_array_length(items)>=n;
         CONTINUE WHEN EXISTS (SELECT FROM jsonb_array_elements(h->'citations') x

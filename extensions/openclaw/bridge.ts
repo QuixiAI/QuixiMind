@@ -11,6 +11,7 @@ export type Options = {
   dataDir?: string;
   httpUrl?: string;
   tokenEnv?: string;
+  rewrite?:boolean;
   autoRecall?: boolean;
   deepRecall?: Mode;
   learning?: boolean;

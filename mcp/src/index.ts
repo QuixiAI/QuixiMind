@@ -108,6 +108,8 @@ server.tool("profile","Read the core memory snapshot",operations.profile.omit({a
 server.tool("intent", "Create, list, match, complete or cancel reminders backed by a trusted memory. Never execute reminders.",
   operations.intent.shape, async args => jsonText(await operate(db, embedCfg, DEFAULT_TENANT, DEFAULT_PRINCIPAL, DEFAULT_OWNER, "intent", args)));
 if (process.env.QUIXIMIND_HOST === "1") {
+  server.tool("prefetch","Prepare a query without reading memory or firing reminders",operations.prefetch.shape,
+    async args=>jsonText(await operate(db,embedCfg,DEFAULT_TENANT,DEFAULT_PRINCIPAL,DEFAULT_OWNER,"prefetch",args)));
   server.tool("provider", "Private host memory operations", operations.provider.shape,
     async args => jsonText(await operate(db, embedCfg, DEFAULT_TENANT, DEFAULT_PRINCIPAL, DEFAULT_OWNER, "provider", args)));
   server.tool("flush", "Host-only verified pre-compaction capture", operations.flush.shape,
