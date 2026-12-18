@@ -1,0 +1,62 @@
+{
+  "id": "quiximind",
+  "name": "QuixiMind",
+  "description": "Local evidence-backed memory and reminders",
+  "kind": "memory",
+  "categories": [
+    "memory"
+  ],
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "command": {
+        "type": "string"
+      },
+      "dataDir": {
+        "type": "string"
+      },
+      "httpUrl": {
+        "type": "string"
+      },
+      "tokenEnv": {
+        "type": "string"
+      },
+      "autoRecall": {
+        "type": "boolean",
+        "default": true
+      },
+      "deepRecall": {
+        "enum": [
+          "off",
+          "auto",
+          "always"
+        ],
+        "default": "off"
+      },
+      "captureTranscript": {
+        "type": "boolean",
+        "default": false
+      },
+      "projectId": {
+        "type": "string"
+      }
+    }
+  },
+  "contracts": {
+    "tools": [
+      "memory_search",
+      "memory_get",
+      "memory_flush",
+      "memory_store"
+    ]
+  },
+  "toolMetadata": {
+    "memory_flush": {
+      "sideEffecting": true
+    },
+    "memory_store": {
+      "sideEffecting": true
+    }
+  }
+}

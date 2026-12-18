@@ -1,3 +1,4 @@
+import { provider, providerRequest } from "./provider";
 import { realpathSync } from "node:fs";
 import { digest } from "./projects";
 import { projectId, roots } from "./projects";
@@ -16,6 +17,7 @@ const fact = z.object({
     z.object({owner_quote:z.string().trim().min(1).max(500)})])).max(12).default([]),
 });
 export const operations = {
+  provider,
   flush: z.object({ ...scope, session_id: z.string().min(1), flush_id: z.string().min(1),
     channel: z.string().optional(), participant_id: z.string().optional(), facts: z.array(fact).min(1).max(24),
     verified_quotes: z.array(z.string().max(500)).max(100).default([]) }),
@@ -31,6 +33,8 @@ export const operations = {
 export async function operate(db: MindDb, cfg: EmbedConfig, tenant: string, principal: string | null,
   owner: string | null, action: keyof typeof operations, input: unknown) {
   const args = operations[action].parse(input);
+  if (action === "provider") return db.withContext(tenant, principal,
+    tx=>providerRequest(tx,cfg,provider.parse(args)),owner);
   if ("facts" in args) {
     const facts: Array<z.infer<typeof fact> & { embedding: string | null }> = [];
     for (const f of args.facts) facts.push({ ...f, embedding: await tryEmbedOne(f.content, "search_document", cfg) });
@@ -39,6 +43,7 @@ export async function operate(db: MindDb, cfg: EmbedConfig, tenant: string, prin
       return row.result;
     },owner);
   }
+  if ("text" in args) throw new Error("Invalid action");
   const text = "action" in args && args.action === "create" ? args.message : args.query;
   const vec = text ? await tryEmbedOne(text, "action" in args && args.action === "create" ? "search_document" : "search_query", cfg) : null;
   return db.withContext(tenant, principal, async tx => {

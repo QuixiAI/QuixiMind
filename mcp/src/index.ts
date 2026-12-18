@@ -101,6 +101,8 @@ server.tool(
 server.tool("intent", "Create, list, match, complete or cancel reminders backed by a trusted memory. Never execute reminders.",
   operations.intent.shape, async args => jsonText(await operate(db, embedCfg, DEFAULT_TENANT, DEFAULT_PRINCIPAL, DEFAULT_OWNER, "intent", args)));
 if (process.env.QUIXIMIND_HOST === "1") {
+  server.tool("provider", "Private host memory operations", operations.provider.shape,
+    async args => jsonText(await operate(db, embedCfg, DEFAULT_TENANT, DEFAULT_PRINCIPAL, DEFAULT_OWNER, "provider", args)));
   server.tool("flush", "Host-only verified pre-compaction capture", operations.flush.shape,
     async args => jsonText(await operate(db, embedCfg, DEFAULT_TENANT, DEFAULT_PRINCIPAL, DEFAULT_OWNER, "flush", args)));
 }
@@ -771,3 +773,4 @@ server.tool(
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
+if (watcher) server.server.onclose = () => watcher.abort();

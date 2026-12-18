@@ -47,7 +47,7 @@ BEGIN
     VALUES (
         v_ns, v_uri, 'conversation', 'Session ' || btrim(p_session_id),
         '', mind._sha256_hex(v_uri), 'external_raw',
-        jsonb_build_object('session_id', btrim(p_session_id))
+        jsonb_build_object('session_id', btrim(p_session_id), 'project_id',p_metadata->>'project_id')
     )
     ON CONFLICT (tenant_id, owner_id, namespace, uri) DO UPDATE SET
         updated_at = now(),
