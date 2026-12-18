@@ -1,0 +1,685 @@
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+import { openMindDb } from "./db.js";
+import { loadEmbedConfig, tryEmbedOne } from "./embed.js";
+import { loadRerankConfig, tryRerank } from "./rerank.js";
+
+// First-party thin MCP adapter for QuixiMind.
+// Works zero-Docker on embedded PGLite by default, or on PostgreSQL when DATABASE_URL is set.
+// Rule: ZERO cognitive logic lives here — only validation, tenant/principal binding,
+// optional embeddinggemma.c & cross-encoder I/O, and direct calls to `mind.*` SQL functions.
+
+const DEFAULT_TENANT = process.env.QUIXIMIND_TENANT_ID ?? "default";
+const DEFAULT_PRINCIPAL = process.env.QUIXIMIND_PRINCIPAL_ID?.trim() || null;
+
+const db = await openMindDb();
+const embedCfg = loadEmbedConfig();
+const rerankCfg = loadRerankConfig();
+
+const server = new McpServer({
+  name: "quiximind",
+  version: "0.3.0",
+});
+
+const jsonText = (data: unknown) => ({
+  content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
+});
+
+const memoryTypeEnum = z.enum([
+  "episodic",
+  "semantic",
+  "procedural",
+  "preference",
+  "goal",
+]);
+
+const trustTierEnum = z.enum([
+  "user_direct",
+  "verified_doc",
+  "agent_inferred",
+  "external_raw",
+  "quarantined",
+]);
+
+server.tool(
+  "ingest_source",
+  "Store a verbatim source document in Layer 1, split into citable chunks, and enqueue embeddings.",
+  {
+    uri: z.string().min(1),
+    content: z.string().min(1),
+    title: z.string().default(""),
+    trust: trustTierEnum.default("verified_doc"),
+    aliases: z.array(z.string()).default([]),
+    namespace: z.string().default("default"),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ uri, content, title, trust, aliases, namespace, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        `SELECT mind.ingest_source(
+           p_uri := $1, p_content := $2, p_title := $3,
+           p_trust := $4::mind.trust_tier, p_namespace := $5, p_aliases := $6
+         ) AS result`,
+        [uri, content, title, trust, namespace, aliases]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "search_sources",
+  "Intent-aware hybrid search over Layer 1 verbatim sources (docs, code, images) with source-prefix boosts, per-source max-pooling, optional cross-encoder reranking, and exact line citations.",
+  {
+    query: z.string().min(1),
+    limit: z.number().int().min(1).max(50).default(10),
+    language: z.string().optional(),
+    source_kind: z.enum(["markdown", "code", "image", "text"]).optional(),
+    modality: z.enum(["text", "image"]).optional(),
+    namespace: z.string().default("default"),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ query, limit, language, source_kind, modality, namespace, tenant_id }) => {
+    const vecLiteral = await tryEmbedOne(query, "search_query", embedCfg);
+    const fetchLimit = rerankCfg.url ? Math.min(50, limit * 3) : limit;
+    const opts = { limit: fetchLimit, namespace, language, source_kind, modality };
+
+    const res = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: Record<string, unknown> }>(
+        "SELECT mind.search_sources($1, $2::vector, $3::jsonb) AS result",
+        [query, vecLiteral, JSON.stringify(opts)]
+      );
+      return row.result;
+    });
+
+    const rawItems = (res.results as Array<Record<string, unknown>>) ?? [];
+    const reranked = await tryRerank(query, rawItems, (r) => String(r.snippet ?? ""), limit, rerankCfg);
+    return jsonText({
+      ...res,
+      engine: db.kind,
+      reranked: reranked.reranked,
+      rerank_model: reranked.model,
+      count: reranked.items.length,
+      results: reranked.items,
+    });
+  }
+);
+
+server.tool(
+  "find_symbol",
+  "Exact or prefix lookup for indexed code symbol definitions (functions, classes, structs, SQL functions).",
+  {
+    symbol: z.string().min(1),
+    language: z.string().optional(),
+    limit: z.number().int().min(1).max(50).default(20),
+    namespace: z.string().default("default"),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ symbol, language, limit, namespace, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        "SELECT mind.find_symbol($1, $2, $3, $4) AS result",
+        [symbol, language ?? null, namespace, limit]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "remember",
+  "Store a typed cognitive memory with provenance and calibrated confidence.",
+  {
+    content: z.string().min(1),
+    type: memoryTypeEnum.default("semantic"),
+    title: z.string().optional(),
+    confidence: z.number().min(0).max(1).default(0.6),
+    importance: z.number().min(0).max(1).default(0.5),
+    trust: trustTierEnum.default("user_direct"),
+    aliases: z.array(z.string()).default([]),
+    namespace: z.string().default("default"),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+    source_ref: z.string().optional(),
+  },
+  async ({
+    content,
+    type,
+    title,
+    confidence,
+    importance,
+    trust,
+    aliases,
+    namespace,
+    tenant_id,
+    source_ref,
+  }) => {
+    const sourceRefs = source_ref ? [{ ref: source_ref, trust: 0.9 }] : [];
+    const vecLiteral = await tryEmbedOne(
+      title ? `${title}: ${content}` : content,
+      "search_document",
+      embedCfg
+    );
+
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        `SELECT mind.remember(
+           p_content := $1, p_type := $2::mind.memory_type, p_title := $3,
+           p_confidence := $4, p_importance := $5, p_trust := $6::mind.trust_tier,
+           p_source_refs := $7::jsonb, p_aliases := $8, p_namespace := $9,
+           p_embedding := $10::vector, p_actor := 'quiximind-mcp'
+         ) AS result`,
+        [
+          content,
+          type,
+          title ?? null,
+          confidence,
+          importance,
+          trust,
+          JSON.stringify(sourceRefs),
+          aliases,
+          namespace,
+          vecLiteral,
+        ]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "recall",
+  "Intent-aware hybrid recall over Layer 2 memories with optional cross-encoder reranking and keyless fallback.",
+  {
+    query: z.string().min(1),
+    limit: z.number().int().min(1).max(50).default(10),
+    types: z.array(memoryTypeEnum).optional(),
+    include_superseded: z.boolean().default(false),
+    namespace: z.string().default("default"),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ query, limit, types, include_superseded, namespace, tenant_id }) => {
+    const vecLiteral = await tryEmbedOne(query, "search_query", embedCfg);
+    const fetchLimit = rerankCfg.url ? Math.min(50, limit * 3) : limit;
+    const opts: Record<string, unknown> = { limit: fetchLimit, namespace, include_superseded };
+    if (types && types.length > 0) opts.types = types;
+
+    const res = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: Record<string, unknown> }>(
+        "SELECT mind.recall($1, $2::vector, $3::jsonb) AS result",
+        [query, vecLiteral, JSON.stringify(opts)]
+      );
+      return row.result;
+    });
+
+    const rawItems = (res.results as Array<Record<string, unknown>>) ?? [];
+    const reranked = await tryRerank(query, rawItems, (r) => String(r.content ?? ""), limit, rerankCfg);
+    return jsonText({
+      ...res,
+      engine: db.kind,
+      reranked: reranked.reranked,
+      rerank_model: reranked.model,
+      count: reranked.items.length,
+      results: reranked.items,
+    });
+  }
+);
+
+server.tool(
+  "add_evidence",
+  "Revise a memory's confidence with independent supporting or contradicting evidence.",
+  {
+    memory_id: z.string().uuid(),
+    stance: z.enum(["supports", "contradicts"]),
+    source_ref: z.string().min(1),
+    trust: z.number().min(0).max(1).default(0.8),
+    note: z.string().optional(),
+    related_memory_id: z.string().uuid().optional(),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ memory_id, stance, source_ref, trust, note, related_memory_id, tenant_id }) => {
+    const source = { ref: source_ref, trust, ...(note ? { note } : {}) };
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        "SELECT mind.add_evidence($1::uuid, $2, $3::jsonb, $4::uuid, 'quiximind-mcp') AS result",
+        [memory_id, stance, JSON.stringify(source), related_memory_id ?? null]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "belief_history",
+  "Inspect the hash-chained belief revision audit trail for a memory.",
+  {
+    memory_id: z.string().uuid(),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ memory_id, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        "SELECT mind.belief_history($1::uuid) AS result",
+        [memory_id]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "link",
+  "Create or update a typed edge in the relational knowledge graph.",
+  {
+    src_id: z.string().min(1),
+    rel_type: z.string().min(1),
+    dst_id: z.string().min(1),
+    src_type: z.string().default("memory"),
+    dst_type: z.string().default("memory"),
+    weight: z.number().min(0).default(1.0),
+    namespace: z.string().default("default"),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ src_id, rel_type, dst_id, src_type, dst_type, weight, namespace, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ edge_id: string }>(
+        "SELECT mind.link($1, $2, $3, $4, $5, $6, '{}'::jsonb, $7) AS edge_id",
+        [src_type, src_id, rel_type, dst_type, dst_id, weight, namespace]
+      );
+      return row;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "supersede",
+  "Mark an outdated memory as superseded by a replacement memory with full lineage.",
+  {
+    old_memory_id: z.string().uuid(),
+    new_memory_id: z.string().uuid(),
+    reason: z.string().min(1),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ old_memory_id, new_memory_id, reason, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        "SELECT mind.supersede($1::uuid, $2::uuid, $3, 'quiximind-mcp') AS result",
+        [old_memory_id, new_memory_id, reason]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "subgraph",
+  "Expand a multi-hop relational subgraph around seed memory IDs via WITH RECURSIVE.",
+  {
+    seed_ids: z.array(z.string().uuid()).min(1),
+    depth: z.number().int().min(0).max(6).default(2),
+    rel_types: z.array(z.string()).optional(),
+    budget: z.number().int().min(1).max(500).default(40),
+    namespace: z.string().default("default"),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ seed_ids, depth, rel_types, budget, namespace, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        "SELECT mind.subgraph($1::uuid[], $2, $3::text[], $4, $5) AS result",
+        [seed_ids, depth, rel_types ?? null, budget, namespace]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "find_conflicts",
+  "List active memories connected by CONTRADICTS edges.",
+  {
+    namespace: z.string().default("default"),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ namespace, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        "SELECT mind.find_conflicts($1) AS result",
+        [namespace]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "as_of",
+  "Return a bitemporal point-in-time snapshot of memories valid at an ISO-8601 timestamp.",
+  {
+    at: z.string().min(1),
+    limit: z.number().int().min(1).max(200).default(50),
+    namespace: z.string().default("default"),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ at, limit, namespace, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        "SELECT mind.as_of($1::timestamptz, $2, $3) AS result",
+        [at, namespace, limit]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "compress_memories",
+  "Archive older memories into a lossy summary with an explicit fidelity receipt.",
+  {
+    memory_ids: z.array(z.string().uuid()).min(1),
+    summary_content: z.string().min(1),
+    fidelity: z.number().min(0).max(1).default(0.75),
+    notes: z.string().default(""),
+    namespace: z.string().default("default"),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ memory_ids, summary_content, fidelity, notes, namespace, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        "SELECT mind.compress_memories($1::uuid[], $2, $3, $4, 'quiximind-mcp', $5) AS result",
+        [memory_ids, summary_content, fidelity, namespace, notes]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "forget",
+  "Soft-delete a memory (72h recovery window; audited in belief_events).",
+  {
+    memory_id: z.string().uuid(),
+    reason: z.string().default("user_requested"),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ memory_id, reason, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        "SELECT mind.forget($1::uuid, $2, 'quiximind-mcp') AS result",
+        [memory_id, reason]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "restore",
+  "Restore a soft-deleted memory within its retention window.",
+  {
+    memory_id: z.string().uuid(),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ memory_id, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        "SELECT mind.restore($1::uuid, 'quiximind-mcp') AS result",
+        [memory_id]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "mint_token",
+  "Mint a team member principal and OAuth Bearer token with namespace and URI-prefix ACLs.",
+  {
+    subject: z.string().min(1),
+    role: z.enum(["admin", "writer", "reader"]).default("writer"),
+    allowed_namespaces: z.array(z.string()).default(["*"]),
+    denied_uri_prefixes: z.array(z.string()).default([]),
+    ttl_hours: z.number().int().min(1).default(720),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ subject, role, allowed_namespaces, denied_uri_prefixes, ttl_hours, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        "SELECT mind.mint_token($1, $2, $3::text[], $4::text[], ARRAY['read','write'], $5) AS result",
+        [subject, role, allowed_namespaces, denied_uri_prefixes, ttl_hours]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "record_turn",
+  "Capture a raw conversation turn into Layer 1 (source_kind='conversation') without polluting durable memories. Optionally pins to the working desk.",
+  {
+    session_id: z.string().min(1),
+    content: z.string().min(1),
+    speaker: z.string().default("user"),
+    pin_to_desk: z.boolean().default(false),
+    namespace: z.string().default("default"),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ session_id, content, speaker, pin_to_desk, namespace, tenant_id }) => {
+    const vecLiteral = await tryEmbedOne(content, "search_document", embedCfg);
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        "SELECT mind.record_turn($1, $2, $3, $4, $5::vector, $6) AS result",
+        [session_id, content, speaker, namespace, vecLiteral, pin_to_desk]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "desk_load",
+  "Load zero-copy pointers to source chunks or memories onto a session's working desk.",
+  {
+    session_id: z.string().min(1),
+    chunk_ids: z.array(z.string().uuid()).optional(),
+    memory_ids: z.array(z.string().uuid()).optional(),
+    pinned: z.boolean().default(false),
+    ttl_hours: z.number().int().min(1).default(24),
+    note: z.string().default(""),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ session_id, chunk_ids, memory_ids, pinned, ttl_hours, note, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        "SELECT mind.desk_load($1, $2::uuid[], $3::uuid[], $4, $5, $6) AS result",
+        [session_id, chunk_ids ?? null, memory_ids ?? null, pinned, ttl_hours, note]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "desk_list",
+  "List hydrated working desk items (source chunks & memories) for a session.",
+  {
+    session_id: z.string().min(1),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ session_id, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        "SELECT mind.desk_list($1) AS result",
+        [session_id]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "desk_pin",
+  "Pin or unpin a working desk item (pinned items are protected from idle GC).",
+  {
+    desk_item_id: z.string().uuid(),
+    pinned: z.boolean().default(true),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ desk_item_id, pinned, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        "SELECT mind.desk_pin($1::uuid, $2) AS result",
+        [desk_item_id, pinned]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "desk_clear",
+  "Clear unpinned (or all) items from a session's working desk.",
+  {
+    session_id: z.string().min(1),
+    include_pinned: z.boolean().default(false),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ session_id, include_pinned, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ cleared: number }>(
+        "SELECT mind.desk_clear($1, $2) AS cleared",
+        [session_id, include_pinned]
+      );
+      return row;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "find_recurring_turns",
+  "Find recurring unpromoted conversation turns ready for consolidation into durable memories.",
+  {
+    min_similarity: z.number().min(0).max(1).default(0.45),
+    min_occurrences: z.number().int().min(2).default(2),
+    limit: z.number().int().min(1).max(50).default(20),
+    namespace: z.string().default("default"),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ min_similarity, min_occurrences, limit, namespace, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        "SELECT mind.find_recurring_turns($1, $2, $3, $4) AS result",
+        [min_similarity, min_occurrences, namespace, limit]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "promote_chunks",
+  "Promote recurring conversation turns or source chunks from Layer 1 into a durable Layer 2 memory with provenance.",
+  {
+    chunk_ids: z.array(z.string().uuid()).min(1),
+    summary_content: z.string().min(1),
+    type: memoryTypeEnum.default("semantic"),
+    title: z.string().optional(),
+    confidence: z.number().min(0).max(1).default(0.7),
+    namespace: z.string().default("default"),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ chunk_ids, summary_content, type, title, confidence, namespace, tenant_id }) => {
+    const vecLiteral = await tryEmbedOne(
+      title ? `${title}: ${summary_content}` : summary_content,
+      "search_document",
+      embedCfg
+    );
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        "SELECT mind.promote_chunks($1::uuid[], $2, $3::mind.memory_type, $4, $5, $6, $7::vector, 'quiximind-mcp') AS result",
+        [chunk_ids, summary_content, type, title ?? null, confidence, namespace, vecLiteral]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "doctor",
+  "Run read-only QuixiMind health diagnostics (stuck queues, stale neighborhoods, expired desk items, dangling edges, belief hash-chain integrity, RLS posture).",
+  {
+    namespace: z.string().optional(),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ namespace, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: Record<string, unknown> }>(
+        "SELECT mind.doctor($1) AS result",
+        [namespace ?? null]
+      );
+      return { ...row.result, engine: db.kind };
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "repair",
+  "Preview (apply=false) or execute (apply=true) safe, non-destructive self-healing repairs (requeue stuck embeddings, refresh neighborhoods, GC expired desk items, prune dangling edges).",
+  {
+    apply: z.boolean().default(false),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ apply, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        "SELECT mind.repair($1) AS result",
+        [apply]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "stats",
+  "Return QuixiMind brain telemetry for a tenant and namespace.",
+  {
+    namespace: z.string().default("default"),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ namespace, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: Record<string, unknown> }>(
+        "SELECT mind.stats($1) AS result",
+        [namespace]
+      );
+      return { ...row.result, engine: db.kind };
+    });
+    return jsonText(result);
+  }
+);
+
+const transport = new StdioServerTransport();
+await server.connect(transport);

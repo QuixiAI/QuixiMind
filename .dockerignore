@@ -1,0 +1,9 @@
+.git
+.github
+cli/target
+mcp/node_modules
+examples
+tests
+*.md
+install.sh
+install.ps1

@@ -1,0 +1,11 @@
+[project]
+name = "quiximind-python-api"
+version = "0.1.0"
+description = "Thin FastAPI REST server calling QuixiMind's pure PostgreSQL ABI"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.34.0",
+    "asyncpg>=0.30.0",
+    "pydantic>=2.10.0",
+]

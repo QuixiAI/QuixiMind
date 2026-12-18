@@ -1,0 +1,24 @@
+{
+  "name": "quiximind-mcp",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "description": "First-party thin MCP server, zero-Docker PGLite runtime, HTTP OAuth gateway, and embeddinggemma.c worker for QuixiMind",
+  "scripts": {
+    "start": "bun run src/index.ts",
+    "start:http": "bun run src/http.ts",
+    "ingest": "bun run src/ingest.ts",
+    "worker": "bun run src/worker.ts",
+    "typecheck": "bunx tsc --noEmit"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "^0.3.1",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "postgres": "^3.4.5",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.8.0"
+  }
+}

@@ -1,0 +1,365 @@
+-- ============================================================================
+-- QuixiMind Pure-SQL Smoke & Multi-Tenant RLS Isolation Test
+-- ============================================================================
+-- Run inside a rolled-back transaction against any initialized QuixiMind DB:
+--   docker exec -i quiximind_db psql -U quiximind -d quiximind -v ON_ERROR_STOP=1 < tests/smoke_test.sql
+-- ============================================================================
+
+BEGIN;
+
+-- Drop down to the non-superuser application role so Postgres enforces RLS
+SET LOCAL ROLE quiximind_app;
+
+DO $$
+DECLARE
+    v_src      JSONB;
+    v_m1       JSONB;
+    v_m2       JSONB;
+    v_m3       JSONB;
+    v_mb       JSONB;
+    v_ev1      JSONB;
+    v_ev_dup   JSONB;
+    v_ev_con   JSONB;
+    v_ev_cross JSONB;
+    v_recall   JSONB;
+    v_graph    JSONB;
+    v_hist     JSONB;
+    v_sup      JSONB;
+    v_comp     JSONB;
+    v_fgt      JSONB;
+    v_rst      JSONB;
+    v_id1      UUID;
+    v_id2      UUID;
+    v_id3      UUID;
+    v_cnt      INT;
+    v_blocked  BOOLEAN := FALSE;
+BEGIN
+    -- ========================================================================
+    -- 0. Fail-closed check: with NO mind.tenant_id set, reads see 0 and writes fail
+    -- ========================================================================
+    SELECT count(*) INTO v_cnt FROM mind.memories;
+    ASSERT v_cnt = 0, 'Unscoped session must see 0 memories';
+
+    BEGIN
+        PERFORM mind.remember('Should fail without tenant_id');
+    EXCEPTION WHEN OTHERS THEN
+        v_blocked := TRUE;
+    END;
+    ASSERT v_blocked, 'Unscoped session must be blocked from inserting memories';
+
+    -- ========================================================================
+    -- 1. Bind to tenant_alpha and run full cognitive lifecycle
+    -- ========================================================================
+    PERFORM mind.set_tenant('tenant_alpha', true);
+
+    v_src := mind.ingest_source(
+        p_uri     := 'docs/architecture.md',
+        p_title   := 'Architecture Notes',
+        p_content := E'Project Helios uses PostgreSQL as its cognitive kernel.\n\nAll graph traversal runs via WITH RECURSIVE over B-tree indexes.',
+        p_trust   := 'verified_doc',
+        p_aliases := ARRAY['Helios Spec']
+    );
+    ASSERT (v_src->>'chunks_created')::int = 2, 'Expected 2 chunks created';
+    ASSERT (v_src->>'unchanged')::boolean = FALSE, 'First ingest should not be unchanged';
+
+    -- Re-ingesting identical content must be an O(1) no-op
+    v_src := mind.ingest_source(
+        p_uri     := 'docs/architecture.md',
+        p_title   := 'Architecture Notes',
+        p_content := E'Project Helios uses PostgreSQL as its cognitive kernel.\n\nAll graph traversal runs via WITH RECURSIVE over B-tree indexes.',
+        p_trust   := 'verified_doc',
+        p_aliases := ARRAY['Helios Spec']
+    );
+    ASSERT (v_src->>'unchanged')::boolean = TRUE, 'Unchanged source must skip re-chunking';
+
+    -- Client-chunked ingestion with exact line numbers + Layer 1 search_sources
+    v_src := mind.ingest_source_chunks(
+        p_uri     := 'docs/retrieval.md',
+        p_title   := 'Retrieval Spec',
+        p_content := E'# Retrieval\nPer-source max-pooling prevents one long doc from crowding out others.',
+        p_chunks  := '[{"content": "Per-source max-pooling prevents one long doc from crowding out others.", "line_start": 2, "line_end": 2}]'::jsonb,
+        p_aliases := ARRAY['MaxPool Spec']
+    );
+    ASSERT (v_src->>'chunks_created')::int = 1, 'Expected 1 client-supplied chunk';
+
+    v_recall := mind.search_sources('max-pooling');
+    ASSERT (v_recall->>'count')::int = 1, 'search_sources should find retrieval.md';
+    ASSERT (v_recall->'results'->0->>'line_start')::int = 2, 'Expected exact line_start citation';
+
+    v_m1 := mind.remember(
+        p_content     := 'Project Helios launches on October 12.',
+        p_type        := 'semantic',
+        p_title       := 'Helios Launch',
+        p_confidence  := 0.60,
+        p_aliases     := ARRAY['Sun Room'],
+        p_source_refs := '[{"ref": "meeting:2026-09-01", "trust": 0.8}]'::jsonb
+    );
+    v_id1 := (v_m1->>'memory_id')::uuid;
+
+    v_m2 := mind.remember(
+        p_content    := 'Alice leads the Project Helios retrieval team.',
+        p_type       := 'semantic',
+        p_title      := 'Alice Role',
+        p_confidence := 0.80
+    );
+    v_id2 := (v_m2->>'memory_id')::uuid;
+
+    -- Calibrated belief revision: independent support raises confidence
+    v_ev1 := mind.add_evidence(
+        v_id1, 'supports',
+        '{"ref": "email:2026-09-05", "trust": 1.0}'::jsonb,
+        v_id2, 'tester'
+    );
+    ASSERT (v_ev1->>'applied')::boolean = TRUE, 'Independent support should apply';
+    ASSERT (v_ev1->>'posterior_confidence')::float > 0.60, 'Confidence should rise';
+
+    -- Duplicate non-independent source is rejected
+    v_ev_dup := mind.add_evidence(
+        v_id1, 'supports',
+        '{"ref": "email:2026-09-05", "trust": 1.0}'::jsonb
+    );
+    ASSERT (v_ev_dup->>'applied')::boolean = FALSE, 'Duplicate source must not double-count';
+
+    -- Independent contradiction lowers confidence
+    v_ev_con := mind.add_evidence(
+        v_id1, 'contradicts',
+        '{"ref": "slack:2026-09-10", "trust": 0.9}'::jsonb
+    );
+    ASSERT (v_ev_con->>'applied')::boolean = TRUE, 'Independent contradiction should apply';
+    ASSERT (v_ev_con->>'posterior_confidence')::float < (v_ev1->>'posterior_confidence')::float, 'Confidence should drop';
+
+    -- Keyless recall by alias ("Sun Room" -> Helios Launch)
+    v_recall := mind.recall('Sun Room');
+    ASSERT (v_recall->>'count')::int >= 1, 'Alias recall should find Helios Launch';
+    ASSERT v_recall->'results'->0->>'evidence_kind' = 'alias_hit', 'Expected alias_hit evidence';
+    ASSERT v_recall->>'create_safety' = 'exists', 'Expected create_safety=exists';
+
+    -- Multi-hop relational subgraph via WITH RECURSIVE
+    PERFORM mind.link('memory', v_id2::text, 'WORKS_ON', 'memory', v_id1::text, 0.95);
+    v_graph := mind.subgraph(ARRAY[v_id2], 2);
+    ASSERT jsonb_array_length(v_graph->'nodes') = 2, 'Subgraph should include both linked nodes';
+    ASSERT jsonb_array_length(v_graph->'edges') >= 1, 'Subgraph should include WORKS_ON edge';
+
+    -- Belief history audit trail
+    v_hist := mind.belief_history(v_id1);
+    ASSERT jsonb_array_length(v_hist->'events') = 4, 'Expected 4 belief events (created + 3 evidence)';
+
+    -- ========================================================================
+    -- 2. Cross-tenant RLS isolation check as tenant_beta
+    -- ========================================================================
+    PERFORM mind.set_tenant('tenant_beta', true);
+
+    SELECT count(*) INTO v_cnt FROM mind.memories;
+    ASSERT v_cnt = 0, 'tenant_beta must see 0 of tenant_alpha memories';
+
+    SELECT count(*) INTO v_cnt FROM mind.sources;
+    ASSERT v_cnt = 0, 'tenant_beta must see 0 of tenant_alpha sources';
+
+    SELECT count(*) INTO v_cnt FROM mind.edges;
+    ASSERT v_cnt = 0, 'tenant_beta must see 0 of tenant_alpha edges';
+
+    SELECT count(*) INTO v_cnt FROM mind.belief_events;
+    ASSERT v_cnt = 0, 'tenant_beta must see 0 of tenant_alpha belief_events';
+
+    SELECT count(*) INTO v_cnt FROM mind.embedding_queue;
+    ASSERT v_cnt = 0, 'tenant_beta must see 0 of tenant_alpha embedding_queue rows';
+
+    -- Recall & subgraph cannot leak tenant_alpha data
+    v_recall := mind.recall('Sun Room');
+    ASSERT (v_recall->>'count')::int = 0, 'tenant_beta recall must not see tenant_alpha alias';
+
+    v_graph := mind.subgraph(ARRAY[v_id2], 2);
+    ASSERT jsonb_array_length(v_graph->'nodes') = 0, 'tenant_beta subgraph must not traverse tenant_alpha nodes';
+
+    -- Cross-tenant mutations are denied / invisible
+    v_ev_cross := mind.add_evidence(v_id1, 'contradicts', '{"ref": "attacker:1", "trust": 1.0}'::jsonb);
+    ASSERT (v_ev_cross->>'applied')::boolean = FALSE AND v_ev_cross->>'reason' = 'not_found',
+        'tenant_beta must not be able to revise tenant_alpha memory';
+
+    v_fgt := mind.forget(v_id1);
+    ASSERT (v_fgt->>'forgotten')::boolean = FALSE, 'tenant_beta must not be able to forget tenant_alpha memory';
+
+    -- tenant_beta can write & recall its own isolated memory
+    v_mb := mind.remember('Tenant Beta private roadmap for Q1.', 'semantic', 'Beta Roadmap', 0.85);
+    v_recall := mind.recall('Beta Roadmap');
+    ASSERT (v_recall->>'count')::int = 1, 'tenant_beta should recall its own memory';
+
+    -- ========================================================================
+    -- 3. Switch back to tenant_alpha and verify tenant_beta data is invisible
+    -- ========================================================================
+    PERFORM mind.set_tenant('tenant_alpha', true);
+
+    v_recall := mind.recall('Beta Roadmap');
+    ASSERT (v_recall->>'count')::int = 0, 'tenant_alpha must not see tenant_beta memory';
+
+    -- Finish lifecycle checks: supersede, compress, forget & restore
+    v_m3 := mind.remember('Project Helios launch moved to November 3.', 'semantic', 'Helios Launch Updated', 0.90);
+    v_id3 := (v_m3->>'memory_id')::uuid;
+    v_sup := mind.supersede(v_id1, v_id3, 'Q4 schedule slip');
+    ASSERT (v_sup->>'replacement_memory_id')::uuid = v_id3, 'Supersession replacement mismatch';
+
+    v_comp := mind.compress_memories(ARRAY[v_id2], 'Alice worked on Helios.', 0.70);
+    ASSERT (v_comp->>'archived_count')::int = 1, 'Expected 1 archived memory';
+
+    v_fgt := mind.forget(v_id3);
+    ASSERT (v_fgt->>'forgotten')::boolean = TRUE, 'Expected forget=true';
+    v_rst := mind.restore(v_id3);
+    ASSERT (v_rst->>'restored')::boolean = TRUE, 'Expected restore=true';
+
+    -- Verify active_memories view respects security_invoker RLS
+    SELECT count(*) INTO v_cnt FROM mind.active_memories;
+    ASSERT v_cnt = 2, 'Expected 2 active memories in tenant_alpha (v_id3 + compressed summary)';
+
+    -- Verify quiximind_app CANNOT call worker_claim_embeddings
+    v_blocked := FALSE;
+    BEGIN
+        PERFORM * FROM mind.worker_claim_embeddings(5);
+    EXCEPTION WHEN insufficient_privilege THEN
+        v_blocked := TRUE;
+    END;
+    ASSERT v_blocked, 'quiximind_app must not have EXECUTE on worker_claim_embeddings';
+
+    -- Verify composite FK rejects cross-tenant UUID reference even on direct insert
+    PERFORM mind.set_tenant('tenant_beta', true);
+    v_blocked := FALSE;
+    BEGIN
+        INSERT INTO mind.memory_supersessions (superseded_memory_id, reason)
+        VALUES (v_id1, 'cross-tenant FK probe');
+    EXCEPTION WHEN foreign_key_violation THEN
+        v_blocked := TRUE;
+    END;
+    ASSERT v_blocked, 'Composite (tenant_id, id) FK must reject cross-tenant UUIDs';
+
+    -- Verify hybrid recall with a vector (exercises hnsw.iterative_scan = relaxed_order)
+    v_recall := mind.recall(
+        'Beta Roadmap',
+        array_fill(0.1::float4, ARRAY[768])::vector,
+        '{"limit": 5}'::jsonb
+    );
+    ASSERT v_recall->>'mode' = 'hybrid', 'Expected hybrid mode when vector is passed';
+
+    -- Verify intent classification, code symbol lookup, source boosts, and OAuth/team ACLs
+    ASSERT mind.classify_intent('what happened yesterday') = 'temporal', 'Expected temporal intent';
+    ASSERT mind.classify_intent('function compute_rank()') = 'code', 'Expected code intent';
+    ASSERT mind.classify_intent('who is Alice') = 'entity', 'Expected entity intent';
+
+    PERFORM mind.set_tenant('tenant_alpha', true);
+    PERFORM mind.ingest_source_chunks(
+        p_uri         := 'src/ranker.ts',
+        p_content     := 'export function computeScore(x: number) { return x * 2; }',
+        p_chunks      := '[{"content": "export function computeScore(x: number) { return x * 2; }", "line_start": 1, "line_end": 1, "language": "typescript", "symbol_name": "computeScore", "symbol_kind": "function"}]'::jsonb,
+        p_title       := 'ranker.ts',
+        p_source_kind := 'code'
+    );
+    ASSERT jsonb_array_length(mind.find_symbol('computeScore', 'typescript')) = 1, 'find_symbol should locate computeScore';
+
+    -- Ingest a restricted doc + mint a reader token denied `secret/` prefix
+    PERFORM mind.ingest_source('secret/payroll.md', 'Confidential executive payroll numbers.', 'Payroll');
+    DECLARE
+        v_tok  JSONB;
+        v_auth JSONB;
+        v_sec  JSONB;
+    BEGIN
+        v_tok := mind.mint_token('alice@acme.com', 'reader', ARRAY['default'], ARRAY['secret/']);
+        v_auth := mind.authenticate_token(v_tok->>'token');
+        ASSERT (v_auth->>'authenticated')::boolean = TRUE, 'Minted token must authenticate';
+        ASSERT v_auth->>'tenant_id' = 'tenant_alpha', 'Token must resolve to tenant_alpha';
+
+        PERFORM mind.set_context(v_auth->>'tenant_id', (v_auth->>'principal_id')::uuid, true);
+        v_sec := mind.search_sources('payroll');
+        ASSERT (v_sec->>'count')::int = 0, 'Principal with denied secret/ prefix must not see secret/payroll.md';
+
+        -- Same principal CAN still see non-denied docs
+        v_sec := mind.search_sources('computeScore');
+        ASSERT (v_sec->>'count')::int = 1, 'Principal should still see non-denied src/ranker.ts';
+
+        -- Revoking token must reject future auth
+        PERFORM mind.set_context('tenant_alpha', NULL, true);
+        ASSERT mind.revoke_token((v_tok->>'token_id')::uuid) = TRUE, 'Token revoke should succeed';
+        v_auth := mind.authenticate_token(v_tok->>'token');
+        ASSERT (v_auth->>'authenticated')::boolean = FALSE AND v_auth->>'reason' = 'revoked', 'Revoked token must be rejected';
+    END;
+
+    -- Verify consolidated RecMem (conversation turns on Layer 1) + Zero-Copy Desk
+    DECLARE
+        v_t1   JSONB;
+        v_t2   JSONB;
+        v_desk JSONB;
+        v_rec  JSONB;
+        v_prom JSONB;
+    BEGIN
+        v_t1 := mind.record_turn('sess_1', 'We should standardize on PostgreSQL 16 for all memory stores.', 'eric', 'default', NULL, TRUE);
+        v_t2 := mind.record_turn('sess_2', 'We should standardize on PostgreSQL 16 for our memory stores.', 'eric');
+        ASSERT (v_t1->>'deduplicated')::boolean = FALSE, 'First turn should be stored';
+
+        v_desk := mind.desk_list('sess_1');
+        ASSERT (v_desk->>'count')::int = 1, 'Pinned turn should appear on sess_1 desk';
+        ASSERT mind.desk_clear('sess_1', FALSE) = 0, 'Unpinned clear must preserve pinned desk item';
+
+        v_rec := mind.find_recurring_turns(0.40, 2);
+        ASSERT jsonb_array_length(v_rec) >= 1, 'find_recurring_turns should detect repeated Postgres theme';
+
+        v_prom := mind.promote_chunks(
+            ARRAY[(v_t1->>'chunk_id')::uuid, (v_t2->>'chunk_id')::uuid],
+            'Standardize on PostgreSQL 16 for memory stores.',
+            'preference', 'DB Standard', 0.85
+        );
+        ASSERT (v_prom->>'promoted_chunks')::int = 2, 'Expected 2 promoted chunks';
+
+        -- Cross-tenant isolation on desk_items
+        PERFORM mind.set_tenant('tenant_beta', true);
+        v_desk := mind.desk_list('sess_1');
+        ASSERT (v_desk->>'count')::int = 0, 'tenant_beta must not see tenant_alpha desk items';
+    END;
+
+    -- Verify mind.doctor() and mind.repair() (dry-run + apply)
+    DECLARE
+        v_doc JSONB;
+        v_rep JSONB;
+    BEGIN
+        PERFORM mind.set_tenant('tenant_alpha', true);
+        -- Plant a dangling edge so doctor detects it and repair cleans it
+        PERFORM mind.link('memory', gen_random_uuid()::text, 'RELATED', 'memory', v_id3::text, 0.5);
+        v_doc := mind.doctor();
+        ASSERT (v_doc->>'healthy')::boolean = FALSE, 'doctor should flag dangling edge';
+
+        v_rep := mind.repair(FALSE);
+        ASSERT v_rep->>'mode' = 'dry_run' AND (v_rep->>'would_prune_dangling_edges')::int >= 1,
+            'repair(false) should report dangling edge in dry_run';
+
+        v_rep := mind.repair(TRUE);
+        ASSERT v_rep->>'mode' = 'applied' AND (v_rep->>'pruned_dangling_edges')::int >= 1,
+            'repair(true) should prune dangling edge';
+
+        v_doc := mind.doctor();
+        ASSERT (v_doc->>'healthy')::boolean = TRUE, 'doctor should report healthy after repair';
+    END;
+
+    RAISE NOTICE 'QuixiMind pure-SQL + multi-tenant RLS + ACL + Code/Intent + RecMem/Desk + Doctor smoke test PASSED!';
+END;
+$$;
+
+-- Verify quiximind_worker can drain embeddings across tenants without direct table access
+RESET ROLE;
+SET LOCAL ROLE quiximind_worker;
+
+DO $$
+DECLARE
+    v_claimed INT;
+    v_denied  BOOLEAN := FALSE;
+BEGIN
+    SELECT count(*) INTO v_claimed FROM mind.worker_claim_embeddings(10);
+    ASSERT v_claimed >= 1, 'quiximind_worker should claim pending cross-tenant embeddings';
+
+    BEGIN
+        PERFORM count(*) FROM mind.memories;
+    EXCEPTION WHEN insufficient_privilege THEN
+        v_denied := TRUE;
+    END;
+    ASSERT v_denied, 'quiximind_worker must have no direct SELECT on mind.memories';
+
+    RAISE NOTICE 'QuixiMind worker role isolation test PASSED!';
+END;
+$$;
+
+ROLLBACK;

@@ -1,0 +1,22 @@
+services:
+  quiximind:
+    image: pgvector/pgvector:pg16
+    container_name: quiximind_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${QUIXIMIND_USER:-quiximind}
+      POSTGRES_PASSWORD: ${QUIXIMIND_PASSWORD:-quiximind}
+      POSTGRES_DB: ${QUIXIMIND_DB:-quiximind}
+    ports:
+      - "127.0.0.1:${QUIXIMIND_PORT:-5439}:5432"
+    volumes:
+      - quiximind_data:/var/lib/postgresql/data
+      - ./sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${QUIXIMIND_USER:-quiximind} -d ${QUIXIMIND_DB:-quiximind}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  quiximind_data:

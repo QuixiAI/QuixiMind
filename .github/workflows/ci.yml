@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  sql-and-rls:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: quiximind
+          POSTGRES_PASSWORD: quiximind
+          POSTGRES_DB: quiximind
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U quiximind -d quiximind"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install psql client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Load SQL schema
+        env:
+          PGPASSWORD: quiximind
+        run: |
+          for f in sql/*.sql; do
+            echo "Applying $f..."
+            psql -h 127.0.0.1 -U quiximind -d quiximind -v ON_ERROR_STOP=1 -f "$f"
+          done
+      - name: Run pure-SQL + RLS + ACL + RecMem + Doctor smoke suite
+        env:
+          PGPASSWORD: quiximind
+        run: psql -h 127.0.0.1 -U quiximind -d quiximind -v ON_ERROR_STOP=1 -f tests/smoke_test.sql
+
+  mcp-and-pglite:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Install & typecheck mcp/
+        working-directory: mcp
+        run: bun install && bun run typecheck
+      - name: Verify zero-Docker embedded PGLite WASM
+        working-directory: mcp
+        run: QUIXIMIND_ENGINE=pglite QUIXIMIND_DATA_DIR=memory:// bun run ingest ./src --tenant ci_pglite
+
+  rust-cli:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check Rust CLI (with embedded SQL)
+        working-directory: cli
+        run: cargo check --all-targets
