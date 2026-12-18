@@ -34,6 +34,7 @@ ON CONFLICT (tenant_id, key) DO NOTHING;
 CREATE TABLE IF NOT EXISTS mind.sources (
     id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id      TEXT NOT NULL DEFAULT mind.current_tenant(),
+    owner_id       TEXT DEFAULT mind.current_owner(), -- NULL = shared across tenant
     namespace      TEXT NOT NULL DEFAULT 'default',
     uri            TEXT NOT NULL,
     source_kind    TEXT NOT NULL DEFAULT 'markdown'
@@ -50,12 +51,13 @@ CREATE TABLE IF NOT EXISTS mind.sources (
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     deleted_at     TIMESTAMPTZ,
     UNIQUE (tenant_id, id),
-    UNIQUE (tenant_id, namespace, uri)
+    UNIQUE NULLS NOT DISTINCT (tenant_id, owner_id, namespace, uri)
 );
 
 CREATE TABLE IF NOT EXISTS mind.source_chunks (
     id                    UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id             TEXT NOT NULL DEFAULT mind.current_tenant(),
+    owner_id              TEXT DEFAULT mind.current_owner(), -- NULL = shared across tenant
     source_id             UUID NOT NULL,
     chunk_index           INT NOT NULL,
     content               TEXT NOT NULL,
@@ -90,6 +92,7 @@ CREATE TABLE IF NOT EXISTS mind.source_chunks (
 CREATE TABLE IF NOT EXISTS mind.memories (
     id                    UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id             TEXT NOT NULL DEFAULT mind.current_tenant(),
+    owner_id              TEXT DEFAULT mind.current_owner(), -- NULL = shared across tenant
     namespace             TEXT NOT NULL DEFAULT 'default',
     type                  mind.memory_type NOT NULL DEFAULT 'semantic',
     status                mind.memory_status NOT NULL DEFAULT 'active',
@@ -161,6 +164,7 @@ CREATE TABLE IF NOT EXISTS mind.memory_sources (
 CREATE TABLE IF NOT EXISTS mind.edges (
     id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id   TEXT NOT NULL DEFAULT mind.current_tenant(),
+    owner_id    TEXT DEFAULT mind.current_owner(), -- NULL = shared across tenant
     namespace   TEXT NOT NULL DEFAULT 'default',
     src_type    TEXT NOT NULL DEFAULT 'memory',
     src_id      TEXT NOT NULL,
@@ -174,7 +178,7 @@ CREATE TABLE IF NOT EXISTS mind.edges (
     properties  JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (tenant_id, namespace, src_type, src_id, rel_type, dst_type, dst_id)
+    UNIQUE NULLS NOT DISTINCT (tenant_id, owner_id, namespace, src_type, src_id, rel_type, dst_type, dst_id)
 );
 
 -- Precomputed 1-hop associative neighborhoods for fast warm recall
@@ -194,6 +198,7 @@ CREATE TABLE IF NOT EXISTS mind.memory_neighborhoods (
 CREATE TABLE IF NOT EXISTS mind.belief_events (
     id                   BIGSERIAL PRIMARY KEY,
     tenant_id            TEXT NOT NULL DEFAULT mind.current_tenant(),
+    owner_id             TEXT DEFAULT mind.current_owner(), -- NULL = shared across tenant
     memory_id            UUID NOT NULL,  -- intentionally no FK: audit outlives purges
     namespace            TEXT NOT NULL DEFAULT 'default',
     event_type           TEXT NOT NULL CHECK (event_type IN (
@@ -245,6 +250,7 @@ CREATE TABLE IF NOT EXISTS mind.compression_receipts (
 CREATE TABLE IF NOT EXISTS mind.desk_items (
     id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id        TEXT NOT NULL DEFAULT mind.current_tenant(),
+    owner_id         TEXT DEFAULT mind.current_owner(), -- NULL = shared across tenant
     session_id       TEXT NOT NULL,
     target_kind      TEXT NOT NULL CHECK (target_kind IN ('source_chunk', 'memory')),
     source_chunk_id  UUID,

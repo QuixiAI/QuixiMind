@@ -335,7 +335,48 @@ BEGIN
         ASSERT (v_doc->>'healthy')::boolean = TRUE, 'doctor should report healthy after repair';
     END;
 
-    RAISE NOTICE 'QuixiMind pure-SQL + multi-tenant RLS + ACL + Code/Intent + RecMem/Desk + Doctor smoke test PASSED!';
+    -- Verify owner_id isolation (NULL = shared org memory; non-NULL = private to owner)
+    DECLARE
+        v_shared  JSONB;
+        v_priv1   JSONB;
+        v_r       JSONB;
+        v_f       JSONB;
+    BEGIN
+        PERFORM mind.set_context('tenant_alpha', NULL, true, NULL);
+        v_shared := mind.remember('Org-wide holiday schedule: office closed Dec 25.', 'semantic', 'Holiday Policy', 0.95);
+        ASSERT (v_shared->>'shared')::boolean = TRUE, 'NULL owner_id must create shared memory';
+
+        -- agent:1 writes a private memory and sees BOTH shared + own private
+        PERFORM mind.set_owner('agent:1', true);
+        v_priv1 := mind.remember('Agent 1 private scratchpad: holiday gift list.', 'semantic', 'Agent 1 Notes', 0.80);
+        ASSERT v_priv1->>'owner_id' = 'agent:1' AND (v_priv1->>'shared')::boolean = FALSE,
+            'agent:1 memory must be private';
+
+        v_r := mind.recall('holiday');
+        ASSERT (v_r->>'count')::int = 2, 'agent:1 should see both shared org memory and its own private memory';
+
+        v_r := mind.recall('holiday', NULL, '{"scope": "shared"}'::jsonb);
+        ASSERT (v_r->>'count')::int = 1, 'scope=shared should return only the shared org memory';
+
+        v_r := mind.recall('holiday', NULL, '{"scope": "private"}'::jsonb);
+        ASSERT (v_r->>'count')::int = 1, 'scope=private should return only agent:1 private memory';
+
+        -- agent:2 sees shared org memory, sees ZERO of agent:1 private memory, and CANNOT forget shared memory
+        PERFORM mind.set_owner('agent:2', true);
+        v_r := mind.recall('holiday');
+        ASSERT (v_r->>'count')::int = 1, 'agent:2 must see shared org memory but NOT agent:1 private memory';
+        ASSERT (v_r->'results'->0->>'shared')::boolean = TRUE, 'Only shared memory should be visible to agent:2';
+
+        v_f := mind.forget((v_shared->>'memory_id')::uuid);
+        ASSERT (v_f->>'forgotten')::boolean = FALSE, 'agent:2 must NOT be able to forget shared org memory';
+
+        v_f := mind.forget((v_priv1->>'memory_id')::uuid);
+        ASSERT (v_f->>'forgotten')::boolean = FALSE, 'agent:2 must NOT be able to forget agent:1 private memory';
+
+        PERFORM mind.set_owner(NULL, true);
+    END;
+
+    RAISE NOTICE 'QuixiMind pure-SQL + multi-tenant RLS + owner_id + ACL + Code/Intent + RecMem/Desk + Doctor smoke test PASSED!';
 END;
 $$;
 

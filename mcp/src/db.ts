@@ -26,7 +26,8 @@ export interface MindDb {
   withContext<T>(
     tenantId: string,
     principalId: string | null,
-    fn: (tx: QueryRunner) => Promise<T>
+    fn: (tx: QueryRunner) => Promise<T>,
+    ownerId?: string | null
   ): Promise<T>;
   close(): Promise<void>;
 }
@@ -68,12 +69,14 @@ export async function openMindDb(): Promise<MindDb> {
       async withContext<T>(
         tenantId: string,
         principalId: string | null,
-        fn: (tx: QueryRunner) => Promise<T>
+        fn: (tx: QueryRunner) => Promise<T>,
+        ownerId: string | null = null
       ): Promise<T> {
         return (await sql.begin(async (tx) => {
-          await tx.unsafe("SELECT mind.set_context($1, $2::uuid, true)", [
+          await tx.unsafe("SELECT mind.set_context($1, $2::uuid, true, $3)", [
             tenantId,
             principalId,
+            ownerId,
           ] as never[]);
           const runner: QueryRunner = {
             query: async <R = Record<string, unknown>>(q: string, p: unknown[] = []) =>
@@ -111,12 +114,14 @@ export async function openMindDb(): Promise<MindDb> {
     async withContext<T>(
       tenantId: string,
       principalId: string | null,
-      fn: (tx: QueryRunner) => Promise<T>
+      fn: (tx: QueryRunner) => Promise<T>,
+      ownerId: string | null = null
     ): Promise<T> {
       return pg.transaction(async (tx) => {
-        await tx.query("SELECT mind.set_context($1, $2::uuid, true)", [
+        await tx.query("SELECT mind.set_context($1, $2::uuid, true, $3)", [
           tenantId,
           principalId,
+          ownerId,
         ]);
         const runner: QueryRunner = {
           query: async <R = Record<string, unknown>>(q: string, p: unknown[] = []) => {

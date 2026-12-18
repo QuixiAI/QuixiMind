@@ -51,16 +51,43 @@ BEGIN
 END;
 $$;
 
--- Bind tenant + principal (for OAuth / team ACL sessions)
+-- Optional owner context within a tenant:
+--   NULL = shared org-wide / admin context (sees all; writes shared owner_id IS NULL)
+--   non-NULL (e.g. 'agent:coder-7', 'user:alice') = reads shared (NULL) + own,
+--   writes only own private rows.
+CREATE OR REPLACE FUNCTION mind.current_owner()
+RETURNS TEXT LANGUAGE sql STABLE AS $$
+    SELECT NULLIF(btrim(current_setting('mind.owner_id', true)), '');
+$$;
+
+CREATE OR REPLACE FUNCTION mind.set_owner(p_owner_id TEXT DEFAULT NULL, p_local BOOLEAN DEFAULT FALSE)
+RETURNS TEXT LANGUAGE plpgsql AS $$
+DECLARE
+    v_owner TEXT := NULLIF(btrim(COALESCE(p_owner_id, '')), '');
+BEGIN
+    PERFORM set_config('mind.owner_id', COALESCE(v_owner, ''), COALESCE(p_local, FALSE));
+    RETURN v_owner;
+END;
+$$;
+
+-- Bind tenant + optional principal + optional owner in one call
 CREATE OR REPLACE FUNCTION mind.set_context(
     p_tenant_id    TEXT,
     p_principal_id UUID DEFAULT NULL,
-    p_local        BOOLEAN DEFAULT TRUE
+    p_local        BOOLEAN DEFAULT TRUE,
+    p_owner_id     TEXT DEFAULT NULL
 ) RETURNS JSONB LANGUAGE plpgsql AS $$
+DECLARE
+    v_owner TEXT := NULLIF(btrim(COALESCE(p_owner_id, '')), '');
 BEGIN
     PERFORM mind.set_tenant(p_tenant_id, p_local);
     PERFORM set_config('mind.principal_id', COALESCE(p_principal_id::text, ''), COALESCE(p_local, TRUE));
-    RETURN jsonb_build_object('tenant_id', btrim(p_tenant_id), 'principal_id', p_principal_id);
+    PERFORM set_config('mind.owner_id', COALESCE(v_owner, ''), COALESCE(p_local, TRUE));
+    RETURN jsonb_build_object(
+        'tenant_id', btrim(p_tenant_id),
+        'principal_id', p_principal_id,
+        'owner_id', v_owner
+    );
 END;
 $$;
 

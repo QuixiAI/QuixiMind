@@ -110,6 +110,7 @@ CREATE OR REPLACE FUNCTION mind.recall(
 ) RETURNS JSONB LANGUAGE plpgsql AS $$
 DECLARE
     v_namespace          TEXT    := COALESCE(NULLIF(p_opts->>'namespace', ''), 'default');
+    v_scope              TEXT    := COALESCE(NULLIF(p_opts->>'scope', ''), 'all'); -- 'all' | 'private' | 'shared'
     v_limit              INT     := LEAST(100, GREATEST(1, COALESCE((p_opts->>'limit')::int, 10)));
     v_include_superseded BOOLEAN := COALESCE((p_opts->>'include_superseded')::boolean, FALSE);
     v_types              TEXT[]  := CASE
@@ -153,6 +154,11 @@ BEGIN
           AND m.deleted_at IS NULL
           AND (v_include_superseded OR (m.status = 'active' AND (m.valid_until IS NULL OR m.valid_until > now())))
           AND (v_types IS NULL OR m.type::text = ANY(v_types))
+          AND (
+              v_scope = 'all'
+              OR (v_scope = 'shared'  AND m.owner_id IS NULL)
+              OR (v_scope = 'private' AND m.owner_id IS NOT NULL AND m.owner_id = mind.current_owner())
+          )
     ),
     vec_arm AS (
         SELECT
@@ -204,6 +210,7 @@ BEGIN
     fused AS (
         SELECT
             e.id,
+            e.owner_id,
             e.type,
             e.status,
             e.title,
@@ -270,6 +277,8 @@ BEGIN
     SELECT
         COALESCE(jsonb_agg(jsonb_build_object(
             'memory_id', r.id,
+            'owner_id', r.owner_id,
+            'shared', r.owner_id IS NULL,
             'type', r.type,
             'status', r.status,
             'title', r.title,
@@ -318,6 +327,7 @@ CREATE OR REPLACE FUNCTION mind.search_sources(
 ) RETURNS JSONB LANGUAGE plpgsql AS $$
 DECLARE
     v_namespace   TEXT  := COALESCE(NULLIF(p_opts->>'namespace', ''), 'default');
+    v_scope       TEXT  := COALESCE(NULLIF(p_opts->>'scope', ''), 'all'); -- 'all' | 'private' | 'shared'
     v_limit       INT   := LEAST(100, GREATEST(1, COALESCE((p_opts->>'limit')::int, 10)));
     v_language    TEXT  := NULLIF(btrim(COALESCE(p_opts->>'language', '')), '');
     v_source_kind TEXT  := NULLIF(btrim(COALESCE(p_opts->>'source_kind', '')), '');
@@ -342,13 +352,18 @@ BEGIN
 
     WITH
     live_sources AS (
-        SELECT s.id, s.uri, s.source_kind, s.mime_type, s.title, s.trust, s.aliases, s.updated_at
+        SELECT s.id, s.owner_id, s.uri, s.source_kind, s.mime_type, s.title, s.trust, s.aliases, s.updated_at
         FROM mind.sources s
         WHERE s.namespace = v_namespace
           AND s.deleted_at IS NULL
           AND (v_source_kind IS NULL OR s.source_kind = v_source_kind)
           AND NOT mind.is_source_excluded(s.uri)
           AND mind.can_access_uri(s.uri)
+          AND (
+              v_scope = 'all'
+              OR (v_scope = 'shared'  AND s.owner_id IS NULL)
+              OR (v_scope = 'private' AND s.owner_id IS NOT NULL AND s.owner_id = mind.current_owner())
+          )
     ),
     vec_best AS (
         SELECT DISTINCT ON (sc.source_id)
@@ -451,6 +466,7 @@ BEGIN
     fused AS (
         SELECT
             ls.id AS source_id,
+            ls.owner_id,
             ls.uri,
             ls.source_kind,
             ls.title,
@@ -500,6 +516,8 @@ BEGIN
     )
     SELECT COALESCE(jsonb_agg(jsonb_build_object(
         'source_id', source_id,
+        'owner_id', owner_id,
+        'shared', owner_id IS NULL,
         'uri', uri,
         'source_kind', source_kind,
         'title', title,
@@ -760,6 +778,7 @@ CREATE OR REPLACE FUNCTION mind.stats(p_namespace TEXT DEFAULT 'default')
 RETURNS JSONB LANGUAGE sql STABLE AS $$
     SELECT jsonb_build_object(
         'tenant_id', mind.current_tenant(),
+        'owner_id', mind.current_owner(),
         'principal_id', mind.current_principal(),
         'namespace', p_namespace,
         'schema_version', COALESCE((SELECT value #>> '{}' FROM mind.config WHERE tenant_id = mind.current_tenant() AND key = 'schema.version'), '0.3.0'),

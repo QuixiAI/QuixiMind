@@ -47,7 +47,7 @@ BEGIN
         '', mind._sha256_hex(v_uri), 'user_direct',
         jsonb_build_object('session_id', btrim(p_session_id))
     )
-    ON CONFLICT (tenant_id, namespace, uri) DO UPDATE SET
+    ON CONFLICT (tenant_id, owner_id, namespace, uri) DO UPDATE SET
         updated_at = now(),
         deleted_at = NULL
     RETURNING id INTO v_source_id;

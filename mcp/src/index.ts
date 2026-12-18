@@ -12,6 +12,7 @@ import { loadRerankConfig, tryRerank } from "./rerank.js";
 
 const DEFAULT_TENANT = process.env.QUIXIMIND_TENANT_ID ?? "default";
 const DEFAULT_PRINCIPAL = process.env.QUIXIMIND_PRINCIPAL_ID?.trim() || null;
+const DEFAULT_OWNER = process.env.QUIXIMIND_OWNER_ID?.trim() || null;
 
 const db = await openMindDb();
 const embedCfg = loadEmbedConfig();
@@ -78,13 +79,15 @@ server.tool(
     language: z.string().optional(),
     source_kind: z.enum(["markdown", "code", "image", "text"]).optional(),
     modality: z.enum(["text", "image"]).optional(),
+    scope: z.enum(["all", "private", "shared"]).default("all"),
+    owner_id: z.string().optional(),
     namespace: z.string().default("default"),
     tenant_id: z.string().default(DEFAULT_TENANT),
   },
-  async ({ query, limit, language, source_kind, modality, namespace, tenant_id }) => {
+  async ({ query, limit, language, source_kind, modality, scope, owner_id, namespace, tenant_id }) => {
     const vecLiteral = await tryEmbedOne(query, "search_query", embedCfg);
     const fetchLimit = rerankCfg.url ? Math.min(50, limit * 3) : limit;
-    const opts = { limit: fetchLimit, namespace, language, source_kind, modality };
+    const opts = { limit: fetchLimit, namespace, language, source_kind, modality, scope };
 
     const res = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
       const [row] = await tx.query<{ result: Record<string, unknown> }>(
@@ -92,7 +95,7 @@ server.tool(
         [query, vecLiteral, JSON.stringify(opts)]
       );
       return row.result;
-    });
+    }, owner_id ?? DEFAULT_OWNER);
 
     const rawItems = (res.results as Array<Record<string, unknown>>) ?? [];
     const reranked = await tryRerank(query, rawItems, (r) => String(r.snippet ?? ""), limit, rerankCfg);
@@ -140,6 +143,7 @@ server.tool(
     importance: z.number().min(0).max(1).default(0.5),
     trust: trustTierEnum.default("user_direct"),
     aliases: z.array(z.string()).default([]),
+    owner_id: z.string().optional(),
     namespace: z.string().default("default"),
     tenant_id: z.string().default(DEFAULT_TENANT),
     source_ref: z.string().optional(),
@@ -152,6 +156,7 @@ server.tool(
     importance,
     trust,
     aliases,
+    owner_id,
     namespace,
     tenant_id,
     source_ref,
@@ -185,7 +190,7 @@ server.tool(
         ]
       );
       return row.result;
-    });
+    }, owner_id ?? DEFAULT_OWNER);
     return jsonText(result);
   }
 );
@@ -198,13 +203,15 @@ server.tool(
     limit: z.number().int().min(1).max(50).default(10),
     types: z.array(memoryTypeEnum).optional(),
     include_superseded: z.boolean().default(false),
+    scope: z.enum(["all", "private", "shared"]).default("all"),
+    owner_id: z.string().optional(),
     namespace: z.string().default("default"),
     tenant_id: z.string().default(DEFAULT_TENANT),
   },
-  async ({ query, limit, types, include_superseded, namespace, tenant_id }) => {
+  async ({ query, limit, types, include_superseded, scope, owner_id, namespace, tenant_id }) => {
     const vecLiteral = await tryEmbedOne(query, "search_query", embedCfg);
     const fetchLimit = rerankCfg.url ? Math.min(50, limit * 3) : limit;
-    const opts: Record<string, unknown> = { limit: fetchLimit, namespace, include_superseded };
+    const opts: Record<string, unknown> = { limit: fetchLimit, namespace, include_superseded, scope };
     if (types && types.length > 0) opts.types = types;
 
     const res = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
@@ -213,7 +220,7 @@ server.tool(
         [query, vecLiteral, JSON.stringify(opts)]
       );
       return row.result;
-    });
+    }, owner_id ?? DEFAULT_OWNER);
 
     const rawItems = (res.results as Array<Record<string, unknown>>) ?? [];
     const reranked = await tryRerank(query, rawItems, (r) => String(r.content ?? ""), limit, rerankCfg);

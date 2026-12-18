@@ -34,6 +34,10 @@ struct Cli {
     #[arg(long, env = "QUIXIMIND_TENANT_ID", default_value = "default")]
     tenant: String,
 
+    /// Optional owner_id (e.g. 'agent:coder-7', 'user:alice'). Omit for shared org-wide context.
+    #[arg(long, env = "QUIXIMIND_OWNER_ID")]
+    owner: Option<String>,
+
     #[arg(long, env = "QUIXIMIND_PRINCIPAL_ID")]
     principal: Option<Uuid>,
 
@@ -62,6 +66,8 @@ enum Commands {
         query: String,
         #[arg(long, default_value_t = 10)]
         limit: i32,
+        #[arg(long, default_value = "all")]
+        scope: String,
         #[arg(long, default_value = "default")]
         namespace: String,
     },
@@ -74,6 +80,8 @@ enum Commands {
         language: Option<String>,
         #[arg(long)]
         source_kind: Option<String>,
+        #[arg(long, default_value = "all")]
+        scope: String,
         #[arg(long, default_value = "default")]
         namespace: String,
     },
@@ -217,11 +225,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // Bind session tenant + optional principal for Postgres RLS & ACL enforcement
+    // Bind session tenant + optional principal + optional owner for Postgres RLS & ACL enforcement
     client
         .query_one(
-            "SELECT mind.set_context($1, $2, false)",
-            &[&cli.tenant, &cli.principal],
+            "SELECT mind.set_context($1, $2, false, $3)",
+            &[&cli.tenant, &cli.principal, &cli.owner],
         )
         .await?;
 
@@ -253,9 +261,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Recall {
             query,
             limit,
+            scope,
             namespace,
         } => {
-            let opts = json!({ "limit": limit, "namespace": namespace });
+            let opts = json!({ "limit": limit, "namespace": namespace, "scope": scope });
             let row = client
                 .query_one("SELECT mind.recall($1, NULL, $2)", &[&query, &opts])
                 .await?;
@@ -266,6 +275,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             limit,
             language,
             source_kind,
+            scope,
             namespace,
         } => {
             let opts = json!({
@@ -273,6 +283,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "namespace": namespace,
                 "language": language,
                 "source_kind": source_kind,
+                "scope": scope,
             });
             let row = client
                 .query_one("SELECT mind.search_sources($1, NULL, $2)", &[&query, &opts])

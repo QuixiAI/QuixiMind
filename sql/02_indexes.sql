@@ -5,6 +5,8 @@
 -- Sources & Chunks
 CREATE INDEX IF NOT EXISTS idx_sources_tenant_ns_uri
     ON mind.sources (tenant_id, namespace, uri) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_sources_tenant_owner
+    ON mind.sources (tenant_id, owner_id) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_sources_aliases
     ON mind.sources USING GIN (aliases);
 CREATE INDEX IF NOT EXISTS idx_source_chunks_tenant_source
@@ -29,6 +31,8 @@ CREATE INDEX IF NOT EXISTS idx_source_chunks_language
 -- Memories (Vector, FTS, Trigram, Alias, Bitemporal, Lifecycle)
 CREATE INDEX IF NOT EXISTS idx_memories_tenant_ns_status_type
     ON mind.memories (tenant_id, namespace, status, type) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_memories_tenant_owner
+    ON mind.memories (tenant_id, owner_id) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_memories_embedding
     ON mind.memories USING hnsw (embedding vector_cosine_ops)
     WHERE embedding IS NOT NULL;

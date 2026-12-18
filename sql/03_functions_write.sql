@@ -130,6 +130,7 @@ BEGIN
     SELECT id, content_hash INTO v_existing_id, v_existing_h
     FROM mind.sources
     WHERE tenant_id = mind.current_tenant()
+      AND owner_id IS NOT DISTINCT FROM mind.current_owner()
       AND namespace = v_ns
       AND uri = p_uri
       AND deleted_at IS NULL;
@@ -138,6 +139,7 @@ BEGIN
         RETURN jsonb_build_object(
             'source_id', v_existing_id,
             'uri', p_uri,
+            'owner_id', mind.current_owner(),
             'content_hash', v_content_hash,
             'unchanged', TRUE,
             'chunks_created', 0
@@ -146,7 +148,7 @@ BEGIN
 
     INSERT INTO mind.sources (namespace, uri, title, content, content_hash, trust, aliases, metadata)
     VALUES (v_ns, p_uri, COALESCE(p_title, ''), p_content, v_content_hash, p_trust, COALESCE(p_aliases, '{}'), COALESCE(p_metadata, '{}'::jsonb))
-    ON CONFLICT (tenant_id, namespace, uri) DO UPDATE SET
+    ON CONFLICT (tenant_id, owner_id, namespace, uri) DO UPDATE SET
         title        = EXCLUDED.title,
         content      = EXCLUDED.content,
         content_hash = EXCLUDED.content_hash,
@@ -233,6 +235,7 @@ BEGIN
     SELECT id, content_hash INTO v_existing_id, v_existing_h
     FROM mind.sources
     WHERE tenant_id = mind.current_tenant()
+      AND owner_id IS NOT DISTINCT FROM mind.current_owner()
       AND namespace = v_ns
       AND uri = p_uri
       AND deleted_at IS NULL;
@@ -241,6 +244,7 @@ BEGIN
         RETURN jsonb_build_object(
             'source_id', v_existing_id,
             'uri', p_uri,
+            'owner_id', mind.current_owner(),
             'source_kind', v_kind,
             'content_hash', v_content_hash,
             'unchanged', TRUE,
@@ -250,7 +254,7 @@ BEGIN
 
     INSERT INTO mind.sources (namespace, uri, source_kind, mime_type, title, content, content_hash, trust, aliases, media_metadata, metadata)
     VALUES (v_ns, p_uri, v_kind, p_mime_type, COALESCE(p_title, ''), p_content, v_content_hash, p_trust, COALESCE(p_aliases, '{}'), COALESCE(p_media_metadata, '{}'::jsonb), COALESCE(p_metadata, '{}'::jsonb))
-    ON CONFLICT (tenant_id, namespace, uri) DO UPDATE SET
+    ON CONFLICT (tenant_id, owner_id, namespace, uri) DO UPDATE SET
         source_kind    = EXCLUDED.source_kind,
         mime_type      = EXCLUDED.mime_type,
         title          = EXCLUDED.title,
@@ -388,6 +392,8 @@ BEGIN
 
     RETURN jsonb_build_object(
         'memory_id', v_id,
+        'owner_id', mind.current_owner(),
+        'shared', mind.current_owner() IS NULL,
         'type', p_type,
         'confidence', v_conf,
         'trust', p_trust,
@@ -516,7 +522,7 @@ BEGIN
         p_src_type, p_src_id, upper(p_rel_type), p_dst_type, p_dst_id,
         GREATEST(0.0, COALESCE(p_weight, 1.0)), COALESCE(p_properties, '{}'::jsonb)
     )
-    ON CONFLICT (tenant_id, namespace, src_type, src_id, rel_type, dst_type, dst_id) DO UPDATE SET
+    ON CONFLICT (tenant_id, owner_id, namespace, src_type, src_id, rel_type, dst_type, dst_id) DO UPDATE SET
         weight     = EXCLUDED.weight,
         properties = mind.edges.properties || EXCLUDED.properties,
         updated_at = now()

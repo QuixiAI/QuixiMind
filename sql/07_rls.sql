@@ -1,40 +1,42 @@
 -- ============================================================================
--- QuixiMind — 07: Strict Multi-Tenant Row-Level Security (Fail-Closed)
+-- QuixiMind — 07: Strict Multi-Tenant + Owner-Scoped Row-Level Security
 -- ============================================================================
--- Every table in the `mind` schema has:
---   1. `tenant_id TEXT NOT NULL DEFAULT mind.current_tenant()`
---   2. `ENABLE ROW LEVEL SECURITY` AND `FORCE ROW LEVEL SECURITY`
---   3. A fail-closed policy requiring `tenant_id = mind.current_tenant()`
+-- Every table in `mind` has ENABLE + FORCE ROW LEVEL SECURITY.
 --
--- Application clients MUST connect as a non-superuser role without BYPASSRLS
--- (such as `quiximind_app` created below) and bind a tenant per session or
--- transaction:
---   SELECT mind.set_tenant('acme');           -- session-scoped
---   SELECT mind.set_tenant('acme', true);     -- transaction-scoped (pooled)
---   SET LOCAL mind.tenant_id = 'acme';        -- raw SQL equivalent
+-- 1. Tenant-level tables enforce:
+--      tenant_id = mind.current_tenant()
+-- 2. Owner-scoped cognitive tables (`sources`, `source_chunks`, `memories`,
+--    `edges`, `belief_events`, `desk_items`) enforce:
+--      - SELECT: tenant matches AND (current_owner IS NULL OR owner_id IS NULL OR owner_id = current_owner)
+--        -> Agents/users see BOTH shared (owner_id IS NULL) AND their own private rows.
+--      - INSERT / UPDATE / DELETE: tenant matches AND (current_owner IS NULL OR owner_id = current_owner)
+--        -> Agents/users can only write/modify their own private rows; only org/admin
+--           context (current_owner IS NULL) can write/modify shared (owner_id IS NULL) rows.
 -- ============================================================================
 
 DO $$
 DECLARE
     v_tbl TEXT;
-    v_tables TEXT[] := ARRAY[
+    v_tenant_only_tables TEXT[] := ARRAY[
         'config',
         'principals',
         'oauth_tokens',
+        'memory_sources',
+        'memory_neighborhoods',
+        'memory_supersessions',
+        'compression_receipts',
+        'embedding_queue'
+    ];
+    v_owner_scoped_tables TEXT[] := ARRAY[
         'sources',
         'source_chunks',
         'memories',
-        'memory_sources',
         'edges',
-        'memory_neighborhoods',
         'belief_events',
-        'memory_supersessions',
-        'compression_receipts',
-        'desk_items',
-        'embedding_queue'
+        'desk_items'
     ];
 BEGIN
-    FOREACH v_tbl IN ARRAY v_tables LOOP
+    FOREACH v_tbl IN ARRAY v_tenant_only_tables LOOP
         EXECUTE format('ALTER TABLE mind.%I ENABLE ROW LEVEL SECURITY', v_tbl);
         EXECUTE format('ALTER TABLE mind.%I FORCE ROW LEVEL SECURITY', v_tbl);
         EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON mind.%I', v_tbl);
@@ -44,6 +46,57 @@ BEGIN
                 FOR ALL
                 USING (tenant_id = mind.current_tenant())
                 WITH CHECK (tenant_id = mind.current_tenant())',
+            v_tbl
+        );
+    END LOOP;
+
+    FOREACH v_tbl IN ARRAY v_owner_scoped_tables LOOP
+        EXECUTE format('ALTER TABLE mind.%I ENABLE ROW LEVEL SECURITY', v_tbl);
+        EXECUTE format('ALTER TABLE mind.%I FORCE ROW LEVEL SECURITY', v_tbl);
+        EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON mind.%I', v_tbl);
+        EXECUTE format('DROP POLICY IF EXISTS owner_read ON mind.%I', v_tbl);
+        EXECUTE format('DROP POLICY IF EXISTS owner_insert ON mind.%I', v_tbl);
+        EXECUTE format('DROP POLICY IF EXISTS owner_update ON mind.%I', v_tbl);
+        EXECUTE format('DROP POLICY IF EXISTS owner_delete ON mind.%I', v_tbl);
+
+        EXECUTE format(
+            'CREATE POLICY owner_read ON mind.%I
+                AS PERMISSIVE FOR SELECT
+                USING (
+                    tenant_id = mind.current_tenant()
+                    AND (mind.current_owner() IS NULL OR owner_id IS NULL OR owner_id = mind.current_owner())
+                )',
+            v_tbl
+        );
+        EXECUTE format(
+            'CREATE POLICY owner_insert ON mind.%I
+                AS PERMISSIVE FOR INSERT
+                WITH CHECK (
+                    tenant_id = mind.current_tenant()
+                    AND (mind.current_owner() IS NULL OR owner_id = mind.current_owner())
+                )',
+            v_tbl
+        );
+        EXECUTE format(
+            'CREATE POLICY owner_update ON mind.%I
+                AS PERMISSIVE FOR UPDATE
+                USING (
+                    tenant_id = mind.current_tenant()
+                    AND (mind.current_owner() IS NULL OR owner_id = mind.current_owner())
+                )
+                WITH CHECK (
+                    tenant_id = mind.current_tenant()
+                    AND (mind.current_owner() IS NULL OR owner_id = mind.current_owner())
+                )',
+            v_tbl
+        );
+        EXECUTE format(
+            'CREATE POLICY owner_delete ON mind.%I
+                AS PERMISSIVE FOR DELETE
+                USING (
+                    tenant_id = mind.current_tenant()
+                    AND (mind.current_owner() IS NULL OR owner_id = mind.current_owner())
+                )',
             v_tbl
         );
     END LOOP;
@@ -75,7 +128,6 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA mind GRANT USAGE, SELECT ON SEQUENCES TO quix
 ALTER DEFAULT PRIVILEGES IN SCHEMA mind GRANT EXECUTE ON FUNCTIONS TO quiximind_app;
 
 -- Create a narrow background worker role for cross-tenant embedding drains.
--- It has NO direct table access and can ONLY execute worker_claim/store_embeddings.
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'quiximind_worker') THEN
