@@ -38,16 +38,16 @@ jobs:
         if: matrix.ext == 'tar.gz'
         run: |
           mkdir -p dist
-          tar -czf "dist/quiximind-${{ matrix.target }}.tar.gz" -C "cli/target/${{ matrix.target }}/release" quiximind
+          tar -czf "dist/qm-${{ matrix.target }}.tar.gz" -C "cli/target/${{ matrix.target }}/release" qm
       - name: Package archive (Windows)
         if: matrix.ext == 'zip'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path "cli/target/${{ matrix.target }}/release/quiximind.exe" -DestinationPath "dist/quiximind-${{ matrix.target }}.zip"
+          Compress-Archive -Path "cli/target/${{ matrix.target }}/release/qm.exe" -DestinationPath "dist/qm-${{ matrix.target }}.zip"
       - uses: actions/upload-artifact@v4
         with:
-          name: quiximind-${{ matrix.target }}
+          name: qm-${{ matrix.target }}
           path: dist/*
 
   publish:

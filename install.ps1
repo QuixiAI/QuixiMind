@@ -16,7 +16,7 @@ $ErrorActionPreference = "Stop"
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\QuixiMind\bin"
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
-$Asset = "quiximind-x86_64-pc-windows-msvc.zip"
+$Asset = "qm-x86_64-pc-windows-msvc.zip"
 $BaseUrl = if ($Version -eq "latest") {
     "https://github.com/$Repo/releases/latest/download"
 } else {
@@ -41,13 +41,13 @@ try {
     if ($ExpectedHash -ne $ActualHash) { throw "SHA-256 mismatch for $Asset" }
 
     Expand-Archive -Path $ZipPath -DestinationPath $TmpDir -Force
-    Copy-Item (Join-Path $TmpDir "quiximind.exe") (Join-Path $InstallDir "quiximind.exe") -Force
-    Write-Host "Installed quiximind.exe to $InstallDir (SHA-256 verified)"
+    Copy-Item (Join-Path $TmpDir "qm.exe") (Join-Path $InstallDir "qm.exe") -Force
+    Write-Host "Installed qm.exe to $InstallDir (SHA-256 verified)"
 
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     if ($UserPath -notlike "*$InstallDir*") {
         [Environment]::SetEnvironmentVariable("Path", "$UserPath;$InstallDir", "User")
-        Write-Host "Added $InstallDir to user PATH. Open a new terminal to use 'quiximind'."
+        Write-Host "Added $InstallDir to user PATH. Open a new terminal to use 'qm'."
     }
 } finally {
     Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue

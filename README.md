@@ -24,10 +24,10 @@ QuixiMind is not an SDK, an agent framework, or a language-locked service. **The
 
 ### Option A: One-Liner Install + Prebuilt Docker DB (Zero Source Clone)
 
-**macOS & Linux** (installs native `quiximind` Rust CLI + starts `ghcr.io/quixiai/quiximind:latest` on port `5439`):
+**macOS & Linux** (installs native `qm` Rust CLI + starts `ghcr.io/quixiai/quiximind:latest` on port `5439`):
 ```bash
 curl -fsSL https://raw.githubusercontent.com/QuixiAI/QuixiMind/main/install.sh | sh -s -- --docker --port 5439
-quiximind doctor
+qm doctor
 ```
 
 **Windows (PowerShell):**
@@ -45,11 +45,11 @@ docker run -d --name quiximind --restart unless-stopped \
 
 ### Option B: Bring Your Own Postgres (Supabase / Neon / RDS / Local)
 
-The `quiximind` Rust binary embeds all `sql/*.sql` files — initialize any PostgreSQL database in one command with no `psql` or repo clone:
+The `qm` Rust binary embeds all `sql/*.sql` files — initialize any PostgreSQL database in one command with no `psql` or repo clone:
 ```bash
 export DATABASE_URL="postgres://user:pass@host:5432/dbname"
-quiximind init-db                   # or: quiximind init-db --skip-rls-roles (managed DBs without CREATEROLE)
-quiximind doctor
+qm init-db                   # or: qm init-db --skip-rls-roles (managed DBs without CREATEROLE)
+qm doctor
 ```
 
 ### Option C: Zero-Docker Local (Embedded PGLite WASM, Zero API Keys)
@@ -140,14 +140,14 @@ QuixiMind includes a thin, first-party MCP server and background embedding worke
 - **Graceful keyless fallback:** If `embeddinggemma.c` isn't running (or `QUIXIMIND_EMBEDDING_URL=off`), `recall` runs keyless lexical + alias + graph retrieval automatically and `remember` queues rows for `bun run worker`.
 - **OAuth Bearer HTTP gateway (`bun run start:http`):** Authenticates `Authorization: Bearer qm_...` tokens via `mind.authenticate_token()` and enforces per-member namespace & URI-prefix ACLs inside SQL.
 
-## First-Party Native Rust CLI (`cli/`)
+## First-Party Native Rust CLI (`cli/` → `qm`)
 
 A single-binary Rust CLI ([`cli/`](cli/)) speaking directly to PostgreSQL as `quiximind_app` (zero Bun/Node/Python required):
 
 ```bash
 cd cli && cargo build --release
-./target/release/quiximind doctor
-./target/release/quiximind stats
+./target/release/qm doctor
+./target/release/qm stats
 ```
 
 ## Examples (Other Languages over the Postgres Port)

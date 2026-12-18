@@ -19,9 +19,9 @@ const EMBEDDED_SQL: &[(&str, &str)] = &[
 
 #[derive(Parser)]
 #[command(
-    name = "quiximind",
+    name = "qm",
     version,
-    about = "Native Rust CLI for QuixiMind's pure PostgreSQL cognitive ABI"
+    about = "Native Rust CLI (qm) for QuixiMind's pure PostgreSQL cognitive ABI"
 )]
 struct Cli {
     #[arg(
@@ -243,7 +243,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         p_confidence := $4,
                         p_aliases    := $5,
                         p_namespace  := $6,
-                        p_actor      := 'quiximind-cli'
+                        p_actor      := 'qm-cli'
                     )",
                     &[&content, &r#type, &title, &confidence, &aliases, &namespace],
                 )
@@ -301,7 +301,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let source = json!({ "ref": source_ref, "trust": trust });
             let row = client
                 .query_one(
-                    "SELECT mind.add_evidence($1, $2, $3, NULL, 'quiximind-cli')",
+                    "SELECT mind.add_evidence($1, $2, $3, NULL, 'qm-cli')",
                     &[&memory_id, &stance, &source],
                 )
                 .await?;
@@ -337,7 +337,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let row = client
                 .query_one(
-                    "SELECT mind.supersede($1, $2, $3, 'quiximind-cli')",
+                    "SELECT mind.supersede($1, $2, $3, 'qm-cli')",
                     &[&old_id, &new_id, &reason],
                 )
                 .await?;

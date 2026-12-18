@@ -1,6 +1,6 @@
 #!/bin/sh
 # QuixiMind Installer (macOS & Linux)
-# Installs the native `quiximind` Rust CLI per-user (~/.local/bin/quiximind)
+# Installs the native `qm` Rust CLI per-user (~/.local/bin/qm)
 # with SHA-256 verification. Pass `--docker [--port 5439]` to also start the
 # prebuilt ghcr.io/quixiai/quiximind:latest PostgreSQL + pgvector container.
 set -eu
@@ -57,7 +57,7 @@ sha256_file() {
 
 install_cli() {
   target="$(detect_target)"
-  asset="quiximind-${target}.tar.gz"
+  asset="qm-${target}.tar.gz"
   if [ "$VERSION" = "latest" ]; then
     base_url="https://github.com/${REPO}/releases/latest/download"
   else
@@ -78,9 +78,9 @@ install_cli() {
     fi
     tar -xzf "${tmpdir}/${asset}" -C "$tmpdir"
     mkdir -p "$INSTALL_DIR"
-    cp "${tmpdir}/quiximind" "${INSTALL_DIR}/quiximind"
-    chmod +x "${INSTALL_DIR}/quiximind"
-    echo "Installed quiximind to ${INSTALL_DIR}/quiximind (SHA-256 verified)"
+    cp "${tmpdir}/qm" "${INSTALL_DIR}/qm"
+    chmod +x "${INSTALL_DIR}/qm"
+    echo "Installed qm to ${INSTALL_DIR}/qm (SHA-256 verified)"
   elif command -v cargo >/dev/null 2>&1; then
     echo "Prebuilt release not found; falling back to cargo install from GitHub..."
     cargo install --git "https://github.com/${REPO}.git" quiximind
@@ -124,7 +124,7 @@ start_docker() {
   echo ""
   echo "QuixiMind is running!"
   echo "  DATABASE_URL=postgres://quiximind_app:quiximind_app@127.0.0.1:${PORT}/quiximind"
-  echo "  quiximind --database-url postgres://quiximind_app:quiximind_app@127.0.0.1:${PORT}/quiximind doctor"
+  echo "  qm --database-url postgres://quiximind_app:quiximind_app@127.0.0.1:${PORT}/quiximind doctor"
 }
 
 install_cli
