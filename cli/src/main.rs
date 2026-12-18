@@ -114,6 +114,11 @@ enum Commands {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// List, trust or untrust a folder
+    Roots {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Search by text or --image FILE, optionally with --modality image|text
     Search {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -373,6 +378,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Ingest { args } => Some(("ingest", args.clone())),
         Commands::Context { args } => Some(("context", args.clone())),
+        Commands::Roots { args } => Some(("roots", args.clone())),
         Commands::Search { args } => Some(("search", args.clone())),
         _ => None,
     };
@@ -731,6 +737,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         | Commands::Worker { .. }
         | Commands::Ingest { .. }
         | Commands::Context { .. }
+        | Commands::Roots { .. }
         | Commands::Search { .. } => unreachable!(),
         Commands::Doctor { namespace } => {
             let row = client

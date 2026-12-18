@@ -1,3 +1,4 @@
+import { startWatch } from "./ingest";
 import { operate, operations } from "./operations.js";
 import { prepareImage, storeImage, decodeImage, imageQuery, InvalidImage } from "./images.js";
 import { openMindDb } from "./db.js";
@@ -16,6 +17,7 @@ const HOST = process.env.QUIXIMIND_HTTP_HOST ?? "127.0.0.1";
 
 const embedCfg = await loadServiceEmbeddings();
 const db = await openMindDb(embedCfg.model);
+const watcher = startWatch(db);
 const rerankCfg = loadRerankConfig();
 
 interface AuthResult {
@@ -87,7 +89,7 @@ Bun.serve({
         const res = await db.withContext(auth.tenant_id, auth.principal_id, async (tx) => {
           const rows = await tx.query<{ result: Record<string, unknown> }>(
             "SELECT mind.recall($1, $2::vector, $3::text::jsonb) AS result",
-            [q, vec, JSON.stringify({ limit: fetchLimit, namespace, context, local_rerank, reinforce: false })]
+            [q, vec, JSON.stringify({ limit: fetchLimit, project_id: url.searchParams.get("project") ?? undefined, namespace, context, local_rerank, reinforce: false })]
           );
           return rows[0].result;
         }, auth.owner_id ?? null);
@@ -142,7 +144,7 @@ Bun.serve({
         const res = await db.withContext(auth.tenant_id, auth.principal_id, async (tx) => {
           const rows = await tx.query<{ result: Record<string, unknown> }>(
             "SELECT mind.search_sources($1, $2::vector, $3::text::jsonb) AS result",
-            [q, vec, JSON.stringify({ limit: fetchLimit, namespace, language, source_kind, modality, context, context_tokens, local_rerank,
+            [q, vec, JSON.stringify({ limit: fetchLimit, project_id: url.searchParams.get("project") ?? undefined, namespace, language, source_kind, modality, context, context_tokens, local_rerank,
               seen_uris, relation_path: path.length ? path : undefined })]
           );
           return rows[0].result;

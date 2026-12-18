@@ -6,7 +6,7 @@ import { imageQuery, maxImageBytes } from "./images.js";
 const { values, positionals } = parseArgs({
   args: process.argv.slice(2), allowPositionals: true,
   options: {
-    image: { type: "string" }, modality: { type: "string" },
+    project: { type: "string" }, image: { type: "string" }, modality: { type: "string" },
     limit: { type: "string", default: "10" }, namespace: { type: "string", default: "default" },
     tenant: { type: "string", default: process.env.QUIXIMIND_TENANT_ID ?? "default" },
     owner: { type: "string" }, "context-tokens": { type: "string", default: "1024" },
@@ -35,7 +35,7 @@ const db = await openMindDb(cfg.model);
 try {
   const result = await db.withContext(values.tenant, process.env.QUIXIMIND_PRINCIPAL_ID?.trim() || null, async tx => {
     const [row] = await tx.query("SELECT mind.search_sources($1, $2::vector, $3::text::jsonb) AS result",
-      [query, vector, JSON.stringify({ limit, namespace, modality, context_tokens })]);
+      [query, vector, JSON.stringify({ limit, namespace, modality, context_tokens, project_id: values.project })]);
     return row.result;
   }, values.owner);
   console.log(JSON.stringify(result, null, 2));

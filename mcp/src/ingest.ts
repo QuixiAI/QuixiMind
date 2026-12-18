@@ -1,3 +1,5 @@
+import { projectId } from "./projects";
+import { watch } from "node:fs";
 import ignore from "ignore";
 import { createHash } from "node:crypto";
 import { imageContent, imageQuery, prepareImage, storeImage, maxImageBytes } from "./images.js";
@@ -393,7 +395,7 @@ async function replaceLinks(tx: QueryRunner, namespace: string, uri: string, lin
 }
 
 export async function indexText(run: Run, page: Page, namespace: string, cfg: EmbedConfig | null,
-  options: { trust?: string; force?: boolean; file?: { old?: State; root: string; prefix: string } } = {}) {
+  options: { trust?: string; force?: boolean; file?: { old?: State; root: string; prefix: string; project: string } } = {}) {
   const { file, force, trust = "verified_doc" } = options;
   const { uri, title, content, chunks, kind, aliases, tags } = page;
   const old = file ? file.old : (await run(tx => inventory(tx, namespace, cfg?.model ?? null, uri)))[0];
@@ -411,7 +413,7 @@ export async function indexText(run: Run, page: Page, namespace: string, cfg: Em
     }
   }
   const metadata = { tags, parser_version: parserVersion, ingest_root: file?.root ?? null,
-    ingest_prefix: file?.prefix ?? null };
+    ingest_prefix: file?.prefix ?? null, project_id: file?.project };
   return run(async tx => {
     const [row] = await tx.query<{ result: ImportResult }>(
       `SELECT mind.ingest_source_chunks(
@@ -480,11 +482,13 @@ function parseArgs(argv: string[]) {
   let namespace = "default";
   let embed = Boolean(loadEmbedConfig().url);
   let force = false;
+  let project: string | undefined;
   let sync = false;
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--tenant" && argv[i + 1]) tenant = argv[++i];
+    else if (a === "--project" && argv[i+1]) project = argv[++i];
     else if (a === "--owner" && argv[i + 1]) owner = argv[++i].trim() || null;
     else if (a === "--shared") owner = null;
     else if (a === "--namespace" && argv[i + 1]) namespace = argv[++i];
@@ -502,25 +506,34 @@ function parseArgs(argv: string[]) {
     );
     process.exit(1);
   }
-  return { target: resolve(target), tenant, owner, namespace: namespace.trim() || "default", embed, force, sync };
+  return { target: resolve(target), project, tenant, owner, namespace: namespace.trim() || "default", embed, force, sync };
 }
 
-export async function ingestFiles(argv: string[]) {
-  const { target, tenant, owner, namespace, embed, force, sync } = parseArgs(argv);
+export async function ingestFiles(argv: string[], sharedDb?: Awaited<ReturnType<typeof openMindDb>>) {
+  const { target, project: override, tenant, owner, namespace, embed, force, sync } = parseArgs(argv);
   const cfg = loadEmbedConfig();
   if (embed && !cfg.url) throw new Error("--embed requires QUIXIMIND_EMBEDDING_URL to be enabled");
   const directory = (await stat(target)).isDirectory();
   if (sync && !directory) throw new Error("--sync requires a directory");
   const rootDir = await realpath(directory ? target : resolve(target, ".."));
   const root = sha256(rootDir);
+  const project = projectId(rootDir, override);
   const files = directory ? await collectFiles(rootDir) : [join(rootDir, basename(target))];
   const scanned = new Set(files);
   const paths = files.map(file => relative(rootDir, file).split(sep).join("/"));
-  const db = await openMindDb();
+  const db = sharedDb ?? await openMindDb();
   const principal = process.env.QUIXIMIND_PRINCIPAL_ID?.trim() || null;
   const run: Run = fn => db.withContext(tenant, principal, fn, owner);
   try {
     const rows = await run(tx => inventory(tx, namespace, embed ? cfg.model : null));
+    await run(async tx => {
+      await tx.query(`INSERT INTO mind.roots(namespace,root,path,project_id) VALUES($1,$2,$3,$4)
+        ON CONFLICT(tenant_id,owner_id,namespace,root) DO UPDATE SET project_id=excluded.project_id`,
+        [namespace, root, rootDir, project]);
+      await tx.query(`UPDATE mind.sources SET metadata=metadata||jsonb_build_object('project_id',$3::text)
+        WHERE tenant_id=mind.current_tenant() AND owner_id IS NOT DISTINCT FROM mind.current_owner()
+        AND namespace=$1 AND metadata->>'ingest_root'=$2 AND metadata->>'project_id' IS DISTINCT FROM $3`,[namespace,root,project]);
+    });
     const byUri = new Map(rows.map(row => [row.uri, row]));
     // Preserve relative URIs for the first collection. Persist the prefix even if
     // the filename that originally collided later disappears.
@@ -561,14 +574,14 @@ export async function ingestFiles(argv: string[]) {
           image.chunk.embedding_model = cfg.model;
         }
         res = await run(tx => storeImage(tx, image, namespace, !same,
-          { parser_version: parserVersion, ingest_root: root, ingest_prefix: prefix }));
+          { parser_version: parserVersion, ingest_root: root, ingest_prefix: prefix, project_id: project }));
         if (visual && (!res.unchanged || res.embeddings_backfilled)) stats.images_embedded++;
         if (!res.unchanged) stats.images_indexed++;
       } else {
         const page = parseTextSource(uri, await readFile(filePath, "utf8"));
         if (!page.content.trim()) continue;
         seen.push(uri);
-        res = await indexText(run, page, namespace, embed ? cfg : null, { force, file: { old, root, prefix } });
+        res = await indexText(run, page, namespace, embed ? cfg : null, { force, file: { old, root, prefix, project } });
         if (!res.unchanged) stats.symbols_indexed += page.chunks.filter(c => c.symbol_name).length;
       }
       stats.links_upserted += res.links_upserted ?? 0;
@@ -580,15 +593,64 @@ export async function ingestFiles(argv: string[]) {
     if (sync) stats.removed = await run(tx => prune(tx, namespace, root, seen));
     return stats;
   } finally {
-    await db.close();
+    if (!sharedDb) await db.close();
   }
 }
 
 export async function ingest() {
-  console.log(JSON.stringify(await ingestFiles(process.argv.slice(2)), null, 2));
+  const args = process.argv.slice(2);
+  if (!args.includes("--watch")) return console.log(JSON.stringify(await ingestFiles(args), null, 2));
+  const db = await openMindDb();
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+  try { await watchFolder(args.filter(a => a !== "--watch"), db, controller.signal); }
+  finally { await db.close(); }
+}
+
+// One writer, including initial reconciliation. Events during a scan schedule
+// another pass. A periodic scan covers dropped events and unsupported backends.
+export async function watchFolder(args: string[], db: Awaited<ReturnType<typeof openMindDb>>, signal: AbortSignal) {
+  const { target } = parseArgs(args);
+  if (!(await stat(target)).isDirectory()) throw new Error("--watch requires a directory");
+  let due = 0;
+  let failures = 0;
+  let watcher;
+  try {
+    watcher = watch(target, { recursive: true }, () => { due = Date.now() + 1500; });
+    watcher.on("error", () => { due = 0; });
+  } catch { console.error("Native watch unavailable. Polling."); }
+  try {
+    while (!signal.aborted) {
+      if (Date.now() < due) { await Bun.sleep(250); continue; }
+      due = Date.now() + (watcher ? 60000 : 2000);
+      try {
+        const stats = await ingestFiles(args,db);
+        failures = 0;
+        console.error(JSON.stringify(stats));
+        args = args.filter(a => a !== "--force");
+      } catch (err) {
+        console.error("Watch scan failed", String(err));
+        due = Date.now() + Math.min(30000, 1000 * 2 ** Math.min(5, failures++));
+      }
+    }
+  } finally { watcher?.close(); }
 }
 
 if (import.meta.main) ingest().catch(err => {
   console.error("ingest failed:", err);
   process.exit(1);
 });
+
+// Services can watch in-process without opening a second embedded database.
+export function startWatch(db: Awaited<ReturnType<typeof openMindDb>>) {
+  const dir = process.env.QUIXIMIND_WATCH;
+  if (!dir) return;
+  const args = [dir];
+  if (process.env.QUIXIMIND_WATCH_SYNC === "1") args.push("--sync");
+  const controller = new AbortController();
+  process.once("beforeExit", () => controller.abort());
+  void watchFolder(args, db, controller.signal).catch(err => console.error("Watch failed", String(err)));
+  return controller;
+}

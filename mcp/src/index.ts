@@ -1,3 +1,4 @@
+import { startWatch } from "./ingest";
 import { operate, operations } from "./operations.js";
 import { indexText, parseTextSource } from "./ingest.js";
 import { prepareImage, storeImage, decodeImage, imageQuery } from "./images.js";
@@ -19,6 +20,7 @@ const DEFAULT_OWNER = process.env.QUIXIMIND_OWNER_ID?.trim() || null;
 
 const embedCfg = await loadServiceEmbeddings();
 const db = await openMindDb(embedCfg.model);
+const watcher = startWatch(db);
 const rerankCfg = loadRerankConfig();
 
 // Always forward DEFAULT_OWNER unless explicitly overridden per tool call

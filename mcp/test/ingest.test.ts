@@ -89,3 +89,9 @@ test("incremental folder imports isolate roots, reuse vectors, reconcile links a
     await rm(temp, { recursive: true, force: true });
   }
 }, 30000);
+
+test("Git remote identity discards userinfo, query and transport", async () => {
+  const { remoteIdentity } = await import("../src/projects");
+  expect(remoteIdentity("git@HOST:org/project.git")).toBe("host/org/project");
+  expect(remoteIdentity("https://me:secret@host/org/project.git?key=value")).toBe("host/org/project");
+});
