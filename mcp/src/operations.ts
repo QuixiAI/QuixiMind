@@ -6,7 +6,21 @@ import { loadEmbedConfig, tryEmbedOne, type EmbedConfig } from "./embed.js";
 
 const scope = { namespace: z.string().min(1).default("default"), project_id: z.string().min(1).optional(),
   session_id: z.string().min(1).optional() };
+const fact = z.object({
+  kind: z.enum(["fact","decision","preference","commitment","correction","intent"]),
+  content: z.string().trim().min(1).max(2000), corrects: z.string().uuid().optional(),
+  keywords: z.array(z.string().min(2).max(100)).max(20).optional(),
+  evidence: z.array(z.union([z.object({memory_id:z.string().uuid()}), z.object({chunk_id:z.string().uuid()}),
+    z.object({owner_quote:z.string().trim().min(1).max(500)})])).max(12).default([]),
+});
 export const operations = {
+  flush: z.object({ ...scope, session_id: z.string().min(1), flush_id: z.string().min(1),
+    channel: z.string().optional(), participant_id: z.string().optional(), facts: z.array(fact).min(1).max(24),
+    verified_quotes: z.array(z.string().max(500)).max(100).default([]) }),
+  intent: z.object({ ...scope, action: z.enum(["create","list","match","complete","cancel"]),
+    channel: z.string().optional(), turn_id: z.string().optional(), query: z.string().optional(),
+    id: z.string().uuid().optional(), memory_id: z.string().uuid().optional(), message: z.string().min(1).max(1000).optional(),
+    keywords: z.array(z.string().min(2).max(100)).max(20).optional(), expires_at: z.string().datetime().optional() }),
   context: z.object({ ...scope, query: z.string().min(1), limit: z.number().int().min(1).max(32).optional(),
     token_budget: z.number().int().min(0).max(16000).optional(), mmr: z.boolean().optional(),
     seen_ids: z.array(z.string()).max(500).optional(), seen_uris: z.array(z.string()).max(500).optional() }),
@@ -15,8 +29,21 @@ export const operations = {
 export async function operate(db: MindDb, cfg: EmbedConfig, tenant: string, principal: string | null,
   owner: string | null, action: keyof typeof operations, input: unknown) {
   const args = operations[action].parse(input);
-  const vec = await tryEmbedOne(args.query, "search_query", cfg);
+  if ("facts" in args) {
+    const facts: Array<z.infer<typeof fact> & { embedding: string | null }> = [];
+    for (const f of args.facts) facts.push({ ...f, embedding: await tryEmbedOne(f.content, "search_document", cfg) });
+    return db.withContext(tenant,principal,async tx => {
+      const [row] = await tx.query("SELECT mind.flush($1::text::jsonb) result",[JSON.stringify({...args,facts})]);
+      return row.result;
+    },owner);
+  }
+  const text = "action" in args && args.action === "create" ? args.message : args.query;
+  const vec = text ? await tryEmbedOne(text, "action" in args && args.action === "create" ? "search_document" : "search_query", cfg) : null;
   return db.withContext(tenant, principal, async tx => {
+    if ("action" in args) {
+      const [row] = await tx.query("SELECT mind.intent($1,$2::text::jsonb,$3::vector) result",[args.action,JSON.stringify(args),vec]);
+      return row.result;
+    }
     const [row] = await tx.query("SELECT mind.context($1,$2::vector,$3::text::jsonb) result",
       [args.query, vec, JSON.stringify(args)]);
     return row.result;
@@ -25,12 +52,17 @@ export async function operate(db: MindDb, cfg: EmbedConfig, tenant: string, prin
 
 export async function cli(action: keyof typeof operations | "roots") {
   const { values: v, positionals } = parseArgs({ args: process.argv.slice(2), allowPositionals: true, options: {
+    channel: { type:"string" }, "turn-id": {type:"string"}, "memory-id": {type:"string"},
+    keyword: {type:"string",multiple:true}, "expires-at": {type:"string"},
     namespace: { type: "string" }, tenant: { type: "string" }, owner: { type: "string" },
     project: { type: "string" }, session: { type: "string" }, limit: { type: "string" },
     "token-budget": { type: "string" }, "seen-id": { type: "string", multiple: true },
     "seen-uri": { type: "string", multiple: true }, "no-mmr": { type: "boolean" },
   }});
-  const args = { namespace: v.namespace, project_id: projectId(process.cwd(), v.project), session_id: v.session,
+  const verb = action === "intent" ? positionals.shift() : undefined;
+  const args = { action: verb, id: verb === "cancel" || verb === "complete" ? positionals[0] : undefined,
+    message: verb === "create" ? positionals.join(" ") : undefined, channel: v.channel, turn_id: v["turn-id"],
+    memory_id: v["memory-id"], keywords: v.keyword, expires_at: v["expires-at"], namespace: v.namespace, project_id: projectId(process.cwd(), v.project), session_id: v.session,
     query: positionals.join(" "), limit: v.limit && Number(v.limit), mmr: !v["no-mmr"],
     token_budget: v["token-budget"] && Number(v["token-budget"]), seen_ids: v["seen-id"], seen_uris: v["seen-uri"] };
   const cfg = loadEmbedConfig();

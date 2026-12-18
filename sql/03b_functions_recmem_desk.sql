@@ -289,7 +289,7 @@ CREATE OR REPLACE FUNCTION mind.find_recurring_turns(
                 ELSE similarity(a.content, b.content)
             END AS sim
         FROM unpromoted a
-        JOIN unpromoted b ON b.id <> a.id
+        JOIN unpromoted b ON b.id <> a.id AND b.session_id<>a.session_id
     ),
     grouped AS (
         SELECT
@@ -388,7 +388,9 @@ BEGIN
         p_source_refs := v_source_refs,
         p_namespace   := p_namespace,
         p_embedding   := p_embedding,
-        p_metadata    := jsonb_build_object('promoted_from_chunks', v_locked_ids),
+        p_metadata    := jsonb_build_object('promoted_from_chunks', v_locked_ids,'project_id',
+            (SELECT s.metadata->>'project_id' FROM mind.sources s JOIN mind.source_chunks c ON c.source_id=s.id
+              WHERE c.id=ANY(v_locked_ids) LIMIT 1)),
         p_actor       := p_actor
     );
     v_mem_id := (v_mem_res->>'memory_id')::uuid;

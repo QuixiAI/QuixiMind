@@ -437,3 +437,20 @@ test("context merges citations, honors seen IDs and a hard budget", () => withTe
   expect((await context({token_budget:1})).count).toBe(0);
   expect((await context({seen_ids:result.items[0].citations.map((c:any)=>c.memory_id)})).count).toBe(0);
 }));
+
+test("flush retries and reminder deliveries are atomic and scoped", () => withTestDb(async tx => {
+  const call = async (sql:string,opts:object) => (await tx.query<{r:any}>(`SELECT mind.${sql}$1::text::jsonb) r`,[JSON.stringify(opts)]))[0].r;
+  const input = {session_id:"s",flush_id:"f",verified_quotes:["Check the gate"],
+    facts:[{kind:"intent",content:"Inspect gate",evidence:[{owner_quote:"Check the gate"}],keywords:["gate"]},
+      {kind:"fact",content:"unverified"}]};
+  const saved = await call("flush(",input);
+  expect((await call("flush(",input)).ids).toEqual(saved.ids);
+  expect((await tx.query("SELECT mind.eligible($1) ok",[saved.ids[1]]))[0].ok).toBe(false);
+  const match = (turn_id:string) => call("intent('match',",{query:"gate",turn_id});
+  const items = await match("a");
+  expect(items.length).toBe(1);
+  expect(await match("a")).toEqual(items);
+  expect(await match("b")).toEqual([]);
+  expect((await call("intent('complete',",{id:items[0].id})).status).toBe("completed");
+  expect(await match("a")).toEqual([]);
+}));

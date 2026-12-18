@@ -72,6 +72,7 @@ Bun.serve({
     try {
       const action = url.pathname.slice(1) as keyof typeof operations;
       if (req.method === "POST" && Object.hasOwn(operations, action)) {
+        if (action === "flush" && auth.role !== "admin") return jsonResponse({error:"host_only"},403);
         const parsed = operations[action].safeParse(await req.json());
         if (!parsed.success) return jsonResponse({ error: "invalid_request", issues: parsed.error.issues }, 400);
         return jsonResponse(await operate(db, embedCfg, auth.tenant_id, auth.principal_id, auth.owner_id ?? null, action, parsed.data));

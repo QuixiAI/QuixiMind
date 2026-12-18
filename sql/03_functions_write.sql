@@ -798,7 +798,8 @@ BEGIN
         p_type      := 'episodic',
         p_trust     := 'agent_inferred',
         p_namespace := p_namespace,
-        p_metadata  := jsonb_build_object('compressed_count', array_length(p_memory_ids, 1)),
+        p_metadata  := jsonb_build_object('compressed_count', array_length(p_memory_ids, 1), 'project_id',
+            (SELECT DISTINCT metadata->>'project_id' FROM mind.memories WHERE id=ANY(p_memory_ids))),
         p_actor     := p_actor
     );
     v_summary_id := (v_summary_res->>'memory_id')::uuid;

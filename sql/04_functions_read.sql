@@ -261,7 +261,7 @@ BEGIN
         WHERE m.tenant_id = mind.current_tenant() AND m.namespace = v_namespace
           AND (mind.current_owner() IS NULL OR m.owner_id IS NULL OR m.owner_id = mind.current_owner())
           AND m.deleted_at IS NULL
-          AND (NOT v_context OR mind.eligible(m.id))
+          AND (NOT v_context OR (NOT m.metadata ? 'evidence_only' AND mind.eligible(m.id)))
           AND ((NOT v_context AND NOT p_opts ? 'project_id') OR m.metadata->>'project_id' IS NOT DISTINCT FROM p_opts->>'project_id')
           AND m.valid_from <= now()
           AND (v_include_superseded OR (m.status = 'active' AND (m.valid_until IS NULL OR m.valid_until > now())))
