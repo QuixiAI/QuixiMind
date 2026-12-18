@@ -62,6 +62,7 @@ const EMBEDDED_SQL: &[(&str, &str)] = &[
     ("04_functions_read.sql", include_str!("../../sql/04_functions_read.sql")),
     ("04b_context.sql", include_str!("../../sql/04b_context.sql")),
     ("04c_capture.sql", include_str!("../../sql/04c_capture.sql")),
+    ("04d_forget.sql", include_str!("../../sql/04d_forget.sql")),
     ("05_functions_queues.sql", include_str!("../../sql/05_functions_queues.sql")),
     ("05b_functions_doctor.sql", include_str!("../../sql/05b_functions_doctor.sql")),
     ("06_views.sql", include_str!("../../sql/06_views.sql")),
@@ -122,6 +123,11 @@ enum Commands {
     },
     /// Create, list, match, complete or cancel a reminder
     Intent {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Preview or confirm permanent removal by origin
+    ForgetOrigin {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -386,6 +392,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Context { args } => Some(("context", args.clone())),
         Commands::Roots { args } => Some(("roots", args.clone())),
         Commands::Intent { args } => Some(("intent", args.clone())),
+        Commands::ForgetOrigin { args } => Some(("forget-origin", args.clone())),
         Commands::Search { args } => Some(("search", args.clone())),
         _ => None,
     };
@@ -746,6 +753,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         | Commands::Context { .. }
         | Commands::Roots { .. }
         | Commands::Intent { .. }
+        | Commands::ForgetOrigin { .. }
         | Commands::Search { .. } => unreachable!(),
         Commands::Doctor { namespace } => {
             let row = client

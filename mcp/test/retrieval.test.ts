@@ -454,3 +454,15 @@ test("flush retries and reminder deliveries are atomic and scoped", () => withTe
   expect((await call("intent('complete',",{id:items[0].id})).status).toBe("completed");
   expect(await match("a")).toEqual([]);
 }));
+
+test("confirmed forgetting follows derived evidence and preserves unrelated originals", () => withTestDb(async tx => {
+  const [row] = await tx.query<{a:string,b:string}>(`SELECT mind.remember('erase me',p_metadata:='{"session_id":"s"}')->>'memory_id' a,
+    mind.remember('keep me')->>'memory_id' b`);
+  await tx.query("SELECT mind.compress_memories($1::uuid[], 'mixed')",[[row.a,row.b]]);
+  const purge = async (confirm:string|null) => (await tx.query<{r:any}>("SELECT mind.forget_origin('session','s','default',$1) r",[confirm]))[0].r;
+  const plan = await purge(null);
+  expect(plan.count).toBe(2);
+  expect((await purge(plan.fingerprint)).removed).toBe(2);
+  expect(await tx.query("SELECT content FROM mind.memories WHERE tenant_id=mind.current_tenant()")).toEqual([{content:"keep me"}]);
+  expect((await tx.query("SELECT mind.suppressed('default','session','s') ok"))[0].ok).toBe(true);
+}));

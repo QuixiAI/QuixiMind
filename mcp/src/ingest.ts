@@ -526,13 +526,17 @@ export async function ingestFiles(argv: string[], sharedDb?: Awaited<ReturnType<
   const run: Run = fn => db.withContext(tenant, principal, fn, owner);
   try {
     const rows = await run(tx => inventory(tx, namespace, embed ? cfg.model : null));
-    await run(async tx => {
+    const suppressed = await run(async tx => {
+      const [blocked] = await tx.query("SELECT mind.suppressed($1,'root',$2) blocked", [namespace,root]);
+      if (blocked.blocked) throw new Error("This folder has been permanently forgotten");
       await tx.query(`INSERT INTO mind.roots(namespace,root,path,project_id) VALUES($1,$2,$3,$4)
         ON CONFLICT(tenant_id,owner_id,namespace,root) DO UPDATE SET project_id=excluded.project_id`,
         [namespace, root, rootDir, project]);
       await tx.query(`UPDATE mind.sources SET metadata=metadata||jsonb_build_object('project_id',$3::text)
         WHERE tenant_id=mind.current_tenant() AND owner_id IS NOT DISTINCT FROM mind.current_owner()
         AND namespace=$1 AND metadata->>'ingest_root'=$2 AND metadata->>'project_id' IS DISTINCT FROM $3`,[namespace,root,project]);
+      return new Set((await tx.query<{digest:string}>(`SELECT digest FROM mind.suppression
+        WHERE tenant_id=mind.current_tenant() AND owner_id IS NOT DISTINCT FROM mind.current_owner() AND namespace=$1`,[namespace])).map(r=>r.digest));
     });
     const byUri = new Map(rows.map(row => [row.uri, row]));
     // Preserve relative URIs for the first collection. Persist the prefix even if
@@ -547,6 +551,7 @@ export async function ingestFiles(argv: string[], sharedDb?: Awaited<ReturnType<
     for (const [i, filePath] of files.entries()) {
       const ext = extname(filePath).toLowerCase();
       const uri = prefix + paths[i];
+      if (suppressed.has(sha256(`["source", ${JSON.stringify(uri)}]`))) continue;
       const old = byUri.get(uri);
       if (old && old.root !== root && (old.root || !force)) {
         throw new Error(`${uri} belongs to another source. Choose a separate namespace.`);

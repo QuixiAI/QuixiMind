@@ -1,3 +1,5 @@
+import { realpathSync } from "node:fs";
+import { digest } from "./projects";
 import { projectId, roots } from "./projects";
 import { parseArgs } from "node:util";
 import { z } from "zod";
@@ -50,8 +52,10 @@ export async function operate(db: MindDb, cfg: EmbedConfig, tenant: string, prin
   }, owner);
 }
 
-export async function cli(action: keyof typeof operations | "roots") {
+export async function cli(action: keyof typeof operations | "roots" | "forget-origin") {
   const { values: v, positionals } = parseArgs({ args: process.argv.slice(2), allowPositionals: true, options: {
+    participant: { type:"string" }, source: {type:"string"}, root: {type:"string"},
+    "dry-run": {type:"boolean"}, confirm: {type:"string"},
     channel: { type:"string" }, "turn-id": {type:"string"}, "memory-id": {type:"string"},
     keyword: {type:"string",multiple:true}, "expires-at": {type:"string"},
     namespace: { type: "string" }, tenant: { type: "string" }, owner: { type: "string" },
@@ -68,6 +72,17 @@ export async function cli(action: keyof typeof operations | "roots") {
   const cfg = loadEmbedConfig();
   const db = await openMindDb(cfg.model);
   try {
+    if (action === "forget-origin") {
+      const keys = (["session","participant","root","source"] as const).filter(k => v[k]);
+      if (keys.length !== 1 || !!v["dry-run"] === !!v.confirm) throw new Error("Choose one origin and either --dry-run or --confirm FINGERPRINT");
+      const key = keys[0], value = v[key]!;
+      const target = key === "root" && !/^[a-f0-9]{64}$/.test(value) ? digest(realpathSync(value)) : value;
+      const rows = await db.withContext(v.tenant ?? process.env.QUIXIMIND_TENANT_ID ?? "default",
+        process.env.QUIXIMIND_PRINCIPAL_ID || null, tx => tx.query("SELECT mind.forget_origin($1,$2,$3,$4) result",
+          [key,target,v.namespace ?? "default",v.confirm ?? null]), v.owner ?? process.env.QUIXIMIND_OWNER_ID ?? null);
+      console.log(JSON.stringify(rows[0].result,null,2));
+      return;
+    }
     if (action === "roots") {
       const rows = await db.withContext(v.tenant ?? process.env.QUIXIMIND_TENANT_ID ?? "default",
         process.env.QUIXIMIND_PRINCIPAL_ID || null, tx => roots(tx,v.namespace ?? "default",positionals[0],positionals[1]),
