@@ -116,7 +116,7 @@ export async function providerRequest(tx: QueryRunner, cfg: EmbedConfig, args: z
     return tx.query(
       `SELECT id,content AS text,mind.eligible(id) eligible FROM mind.memories m WHERE ${visible}
         AND (id::text=$3 OR ($3='' AND mind.eligible(id) AND NOT metadata ? 'evidence_only'))
-      UNION ALL SELECT c.id,c.content,mind.source_eligible(s) FROM mind.source_chunks c JOIN mind.sources s ON c.source_id=s.id
+      UNION ALL SELECT c.id,c.content,(mind.source_eligible(s) AND mind.screen(c.content) IS NULL) FROM mind.source_chunks c JOIN mind.sources s ON c.source_id=s.id
         WHERE c.id::text=$3 AND s.namespace=$1 AND s.tenant_id=mind.current_tenant() AND s.owner_id IS NOT DISTINCT FROM mind.current_owner()
         AND s.deleted_at IS NULL AND s.metadata->>'project_id' IS NOT DISTINCT FROM $2::text AND mind.can_access_uri(s.uri)
       ORDER BY id LIMIT $4`,
@@ -180,7 +180,7 @@ export async function providerRequest(tx: QueryRunner, cfg: EmbedConfig, args: z
     const eligible = await tx.query<{ id: string }>(
       `SELECT id FROM mind.memories m WHERE id=ANY($1::uuid[]) AND mind.eligible(id)
       AND NOT metadata ? 'evidence_only' UNION ALL SELECT c.id FROM mind.source_chunks c JOIN mind.sources s ON s.id=c.source_id
-      WHERE c.id=ANY($1::uuid[]) AND mind.source_eligible(s)`,
+      WHERE c.id=ANY($1::uuid[]) AND (mind.source_eligible(s) AND mind.screen(c.content) IS NULL)`,
       [ranked.map((row) => row.id)],
     );
     const trusted = new Set(eligible.map((row) => row.id));

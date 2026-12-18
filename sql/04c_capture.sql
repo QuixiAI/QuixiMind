@@ -32,6 +32,7 @@ BEGIN
     IF NOT mind.can_access_namespace(ns) THEN RAISE EXCEPTION 'namespace denied'; END IF;
     IF action<>'list' THEN PERFORM mind.require_write_access(ns); END IF;
     IF action='create' THEN
+        IF mind.screen(concat_ws(' ',opts->>'message',opts->>'keywords')) IS NOT NULL THEN RAISE EXCEPTION 'unsafe reminder'; END IF;
         IF mind.suppressed(ns,'session',opts->>'session_id') THEN RAISE EXCEPTION 'suppressed origin'; END IF;
         SELECT array_agg(DISTINCT lower(trim(k))) INTO triggers FROM jsonb_array_elements_text(opts->'keywords') k
             WHERE length(trim(k)) BETWEEN 2 AND 100;
@@ -58,7 +59,7 @@ BEGIN
               AND i.owner_id IS NOT DISTINCT FROM mind.current_owner() AND i.project_id IS NOT DISTINCT FROM proj
               AND (i.session_id IS NULL OR i.session_id=opts->>'session_id') AND (i.channel IS NULL OR i.channel=opts->>'channel')
               AND i.status IN ('armed','fired') AND i.remaining>0 AND i.expires_at>now()
-              AND (i.last_fired IS NULL OR i.last_fired<=now()-interval '24 hours') AND mind.eligible(i.memory_id)
+              AND (i.last_fired IS NULL OR i.last_fired<=now()-interval '24 hours') AND mind.eligible(i.memory_id) AND mind.screen(i.message) IS NULL
               ORDER BY score DESC,i.id LIMIT 20 FOR UPDATE LOOP
                 EXIT WHEN cardinality(delivered)>=least(3,coalesce((opts->>'delivery_limit')::int,3));
                 CONTINUE WHEN item.cost>chars_left;
@@ -87,7 +88,7 @@ BEGIN
       FROM mind.intents i WHERE i.tenant_id=mind.current_tenant() AND i.namespace=ns
         AND i.owner_id IS NOT DISTINCT FROM mind.current_owner() AND i.project_id IS NOT DISTINCT FROM proj
         AND (i.session_id IS NULL OR i.session_id=opts->>'session_id') AND (i.channel IS NULL OR i.channel=opts->>'channel')
-        AND (action='list' OR (i.id=ANY(delivered) AND i.expires_at>now() AND i.status='fired' AND mind.eligible(i.memory_id)));
+        AND (action='list' OR (i.id=ANY(delivered) AND i.expires_at>now() AND i.status='fired' AND mind.eligible(i.memory_id) AND mind.screen(i.message) IS NULL));
     RETURN result;
 END $$;
 
@@ -143,7 +144,7 @@ BEGIN
             ELSIF evidence ? 'chunk_id' THEN
                 IF NOT EXISTS(SELECT FROM mind.source_chunks c JOIN mind.sources s ON s.id=c.source_id
                   WHERE c.id=(evidence->>'chunk_id')::uuid AND s.namespace=ns
-                  AND s.metadata->>'project_id' IS NOT DISTINCT FROM project AND mind.source_eligible(s))
+                  AND s.metadata->>'project_id' IS NOT DISTINCT FROM project AND mind.source_eligible(s) AND mind.screen(c.content) IS NULL)
                   THEN RAISE EXCEPTION 'invalid source evidence'; END IF;
                 evidence := jsonb_build_object('chunk_id',evidence->>'chunk_id');
             ELSE RAISE EXCEPTION 'invalid evidence'; END IF;

@@ -53,6 +53,7 @@ async fn connect_pg(dsn: &str) -> Result<tokio_postgres::Client, Box<dyn std::er
 const EMBEDDED_SQL: &[(&str, &str)] = &[
     ("00_extensions_and_schema.sql", include_str!("../../sql/00_extensions_and_schema.sql")),
     ("01_tables.sql", include_str!("../../sql/01_tables.sql")),
+    ("01a_screen.sql", include_str!("../../sql/01a_screen.sql")),
     ("01b_acl_oauth.sql", include_str!("../../sql/01b_acl_oauth.sql")),
     ("01c_origins.sql", include_str!("../../sql/01c_origins.sql")),
     ("02_indexes.sql", include_str!("../../sql/02_indexes.sql")),

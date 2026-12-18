@@ -993,7 +993,8 @@ BEGIN
             ORDER BY chunk_index ASC
             LIMIT 1
         ) first_c ON true
-        WHERE (ca.id IS NOT NULL OR v.source_id IS NOT NULL OR f.source_id IS NOT NULL
+        WHERE (NOT v_context OR mind.screen(coalesce(cc.content,v.chunk_text,f.chunk_text,first_c.content)) IS NULL)
+          AND (ca.id IS NOT NULL OR v.source_id IS NOT NULL OR f.source_id IS NOT NULL
                OR n.source_id IS NOT NULL OR g.source_id IS NOT NULL)
           AND (NOT COALESCE(p_opts ? 'relation_path',false) OR g.source_id IS NOT NULL)
           AND (NOT v_context OR NOT (COALESCE((p_opts->'seen_uris') ? ls.uri, false)
@@ -1034,7 +1035,7 @@ BEGIN
     -- Expand only final hits. Preserve the winning passage, ordering and citations.
     -- Budget just the two adjacent passages, estimated at three characters/token.
     SELECT COALESCE(jsonb_agg(hit || jsonb_build_object(
-        'heading_path', COALESCE(c.heading_path, '{}'),
+        'heading_path', CASE WHEN v_context AND mind.screen(array_to_string(c.heading_path,' ')) IS NOT NULL THEN '{}' ELSE COALESCE(c.heading_path, '{}') END,
         'depth', COALESCE(c.depth, 0),
         'parent_chunk_id', c.parent_chunk_id,
         'context_chunks', COALESCE(neighbors.items, '[]'::jsonb)
@@ -1053,7 +1054,7 @@ BEGIN
                 ORDER BY length(sc.content), sc.chunk_index
             ) AS tokens
             FROM mind.source_chunks sc
-            WHERE v_context_tokens > 0 AND c.modality = 'text'
+            WHERE (NOT v_context OR mind.screen(sc.content) IS NULL) AND v_context_tokens > 0 AND c.modality = 'text'
               AND hit->>'source_kind' <> 'conversation'
               AND sc.source_id = c.source_id AND sc.modality = 'text'
               AND sc.parent_chunk_id IS NOT DISTINCT FROM c.parent_chunk_id

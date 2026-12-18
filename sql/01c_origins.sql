@@ -70,6 +70,7 @@ CREATE OR REPLACE FUNCTION mind.source_eligible(s mind.sources) RETURNS boolean 
     SELECT s.tenant_id=mind.current_tenant() AND s.deleted_at IS NULL
       AND (s.owner_id IS NULL OR s.owner_id=mind.current_owner())
       AND mind.can_access_namespace(s.namespace) AND mind.can_access_uri(s.uri)
+      AND mind.screen(concat_ws(' ',s.title,s.uri,array_to_string(s.aliases,' '))) IS NULL
       AND s.trust IN ('user_direct','verified_doc')
       AND (NOT s.metadata ? 'ingest_root' OR EXISTS (
         SELECT 1 FROM mind.roots r WHERE r.tenant_id=s.tenant_id AND r.namespace=s.namespace
@@ -91,6 +92,7 @@ BEGIN
       AND valid_from<=now() AND (cardinality(visited)>0 OR valid_until IS NULL OR valid_until>now());
     IF NOT FOUND OR m.trust IN ('external_raw','quarantined') THEN RETURN false; END IF;
     IF m.trust='agent_inferred' AND m.metadata->>'review_only'='true' THEN RETURN false; END IF;
+    IF mind.screen(concat_ws(' ',m.title,m.content,m.source_refs::text)) IS NOT NULL THEN RETURN false; END IF;
     anchored := m.trust IN ('user_direct','verified_doc');
     IF NOT anchored AND EXISTS (SELECT FROM jsonb_array_elements(m.source_refs) x
         WHERE coalesce(x->>'source_id',x->>'chunk_id',x->>'memory_id') IS NULL) THEN RETURN false; END IF;
@@ -105,7 +107,7 @@ BEGIN
             anchored := true;
         ELSIF dep.kind='source_id' THEN
             IF NOT EXISTS (SELECT FROM mind.sources s WHERE s.id::text=dep.ref AND s.namespace=m.namespace
-                AND s.content_hash=dep.version AND (s.owner_id IS NULL OR s.owner_id=m.owner_id)
+                AND mind.screen(s.content) IS NULL AND s.content_hash=dep.version AND (s.owner_id IS NULL OR s.owner_id=m.owner_id)
                 AND s.metadata->>'project_id' IS NOT DISTINCT FROM m.metadata->>'project_id'
                 AND mind.source_eligible(s)) THEN RETURN false; END IF;
             anchored := true;

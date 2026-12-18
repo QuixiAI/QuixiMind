@@ -35,7 +35,7 @@ BEGIN
       FROM mind.desk_items d JOIN mind.source_chunks c ON c.id=d.source_chunk_id JOIN mind.sources s ON s.id=c.source_id
       WHERE NOT (seen ? c.id::text OR seen ? s.id::text OR coalesce(opts->'seen_uris','[]') ? s.uri)
         AND d.session_id=opts->>'session_id' AND d.tenant_id=mind.current_tenant()
-        AND d.owner_id IS NOT DISTINCT FROM mind.current_owner() AND s.namespace=ns AND mind.source_eligible(s)
+        AND d.owner_id IS NOT DISTINCT FROM mind.current_owner() AND s.namespace=ns AND mind.source_eligible(s) AND mind.screen(c.content) IS NULL
         AND (d.pinned OR d.expires_at IS NULL OR d.expires_at>now())
         AND s.metadata->>'project_id' IS NOT DISTINCT FROM opts->>'project_id'
       ORDER BY priority,id LIMIT 64

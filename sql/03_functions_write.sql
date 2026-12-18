@@ -513,6 +513,12 @@ BEGIN
     END IF;
     PERFORM mind.require_write_access(COALESCE(p_namespace, 'default'));
 
+    IF mind.screen(concat_ws(' ',p_title,p_content,p_source_refs::text)) IS NOT NULL THEN
+        p_trust := 'quarantined';
+        p_metadata := coalesce(p_metadata,'{}') || jsonb_build_object('screen_reason',mind.screen(concat_ws(' ',p_title,p_content,p_source_refs::text)));
+        p_embedding := NULL;
+        v_embed_stat := 'skipped';
+    END IF;
     INSERT INTO mind.memories (
         namespace, type, title, content, aliases,
         embedding, embedding_model, embedding_status, embedded_at,
@@ -527,7 +533,7 @@ BEGIN
     ) RETURNING id INTO v_id;
 
     -- Enqueue for async embedding if caller did not supply a vector
-    IF p_embedding IS NULL THEN
+    IF p_embedding IS NULL AND p_trust<>'quarantined' THEN
         INSERT INTO mind.embedding_queue (target_kind, target_id, content, title)
         VALUES ('memory', v_id, p_content, p_title)
         ON CONFLICT (tenant_id, target_kind, target_id) DO NOTHING;
