@@ -466,3 +466,88 @@ test("confirmed forgetting follows derived evidence and preserves unrelated orig
   expect(await tx.query("SELECT content FROM mind.memories WHERE tenant_id=mind.current_tenant()")).toEqual([{content:"keep me"}]);
   expect((await tx.query("SELECT mind.suppressed('default','session','s') ok"))[0].ok).toBe(true);
 }));
+
+test("automatic retrieval respects project, owner and revocation before ranking", () => withTestDb(async tx => {
+  await tx.query(`INSERT INTO mind.roots(namespace,root,path,project_id) VALUES('default','r','/notes','p')`);
+  const [doc] = await tx.query<{id:string}>(`SELECT mind.ingest_source('guide','Atlas launch',p_title:='Atlas',
+    p_metadata:='{"project_id":"p","ingest_root":"r"}')->>'source_id' id`);
+  const ctx = async (project:string) => (await tx.query<{r:any}>(
+    "SELECT mind.context('Atlas',null,jsonb_build_object('project_id',$1::text)) r",[project]))[0].r;
+  expect((await ctx("p")).count).toBe(0);
+  await tx.query("UPDATE mind.roots SET trusted=true WHERE tenant_id=mind.current_tenant()");
+  expect((await ctx("p")).count).toBe(1);
+  expect((await ctx("other")).count).toBe(0);
+  const [m] = await tx.query<{id:string}>(`SELECT mind.remember('Atlas launch',p_trust:='agent_inferred',
+    p_source_refs:=jsonb_build_array(jsonb_build_object('source_id',$1::text)),p_metadata:='{"project_id":"p"}')->>'memory_id' id`,[doc.id]);
+  const eligible=async ()=>(await tx.query("SELECT mind.eligible($1) ok",[m.id]))[0].ok;
+  expect(await eligible()).toBe(true);
+  await tx.query("UPDATE mind.roots SET trusted=false WHERE tenant_id=mind.current_tenant()");
+  expect(await eligible()).toBe(false);
+  await tx.query("UPDATE mind.roots SET trusted=true WHERE tenant_id=mind.current_tenant()");
+  await tx.query("INSERT INTO mind.origins(namespace,child_id,kind,ref) VALUES('default',$1::uuid,'memory_id',$1::uuid::text)",[m.id]);
+  expect(await eligible()).toBe(false);
+  await tx.query("SELECT mind.set_owner('first',true)");
+  await tx.query("SELECT mind.remember('private','preference')");
+  await tx.query("SELECT mind.set_owner('second',true)");
+  expect((await ctx("other")).count).toBe(0);
+}));
+
+test("intent context enforces budgets, session boundaries and retry semantics", () => withTestDb(async tx => {
+  const [m]=await tx.query<{id:string}>("SELECT mind.remember('original')->>'memory_id' id");
+  await tx.query(`SELECT mind.intent('create',$1::text::jsonb)`,[JSON.stringify({
+    memory_id:m.id,session_id:"a",message:"Confirm departure",keywords:["gate"]})]);
+  const run=async (session_id:string, turn_id:string,token_budget=1500) => (await tx.query<{r:any}>(
+    "SELECT mind.context('gate',null,$1::text::jsonb) r",[JSON.stringify({session_id,turn_id,token_budget})]))[0].r;
+  expect((await run("b","1")).count).toBe(0);
+  expect((await run("a","tiny",1)).count).toBe(0);
+  const first=await run("a","1");
+  expect(first.items[0].reason).toBe("reminder");
+  expect(await run("a","1")).toEqual(first);
+  expect((await run("a","2")).count).toBe(0);
+}));
+
+test("stale confirmations fail and participant purge keeps other turns", () => withTestDb(async tx => {
+  const turn=async (text:string,speaker:string)=>tx.query("SELECT mind.record_turn('s',$1,$2)",[text,speaker]);
+  await turn("one","a");
+  await turn("other","b");
+  const plan=async ()=>(await tx.query<{r:any}>("SELECT mind.forget_origin('participant','a') r"))[0].r;
+  const confirm=(fp:string)=>tx.query("SELECT mind.forget_origin('participant','a','default',$1)",[fp]);
+  const first=await plan();
+  await turn("two","a");
+  await tx.query("SELECT set_config('mind.test_fingerprint',$1,true)",[first.fingerprint]);
+  await tx.query(`DO $$ BEGIN
+    PERFORM mind.forget_origin('participant','a','default',current_setting('mind.test_fingerprint'));
+    RAISE EXCEPTION 'accepted changed data';
+  EXCEPTION WHEN raise_exception THEN IF sqlerrm <> 'empty or stale preview' THEN RAISE; END IF;
+  END $$`);
+  const latest=await plan();
+  expect(latest.count).toBe(2);
+  await confirm(latest.fingerprint);
+  expect(await tx.query("SELECT content FROM mind.source_chunks WHERE tenant_id=mind.current_tenant()")).toEqual([{content:"other"}]);
+  await tx.query(`DO $$ BEGIN
+    PERFORM mind.record_turn('s','new','a');
+    RAISE EXCEPTION 'accepted re-import';
+  EXCEPTION WHEN raise_exception THEN IF sqlerrm <> 'suppressed origin' THEN RAISE; END IF;
+  END $$`);
+}));
+
+test("diversity keeps code priority, collapses exact duplicates and favors new evidence", () => withTestDb(async tx => {
+  const rows=[
+    {snippet:"alpha beta gamma",uri:"a",score:1,evidence_kind:"code_definition"},
+    {snippet:"Alpha   beta gamma",uri:"b",score:0.99},
+    {snippet:"alpha beta gamma delta",uri:"c",score:0.98},
+    {snippet:"epsilon zeta",uri:"d",score:0.94},
+  ];
+  const [result]=await tx.query<{hits:{uri:string,citations:unknown[]}[]}>(
+    "SELECT mind.diversify($1::text::jsonb,2) hits",[JSON.stringify(rows)]);
+  expect(result.hits.map(h=>h.uri)).toEqual(["a","d"]);
+  expect(result.hits[0].citations.length).toBe(2);
+}));
+
+test("a new participant cannot inherit approval from a reviewed transcript", () => withTestDb(async tx => {
+  await tx.query("SELECT mind.record_turn('shared','same words','first')");
+  await tx.query("UPDATE mind.sources SET trust='user_direct' WHERE tenant_id=mind.current_tenant()");
+  const [next]=await tx.query<{r:any}>("SELECT mind.record_turn('shared','same words','second') r");
+  expect(next.r.deduplicated).toBe(false);
+  expect((await tx.query("SELECT mind.source_eligible(s) ok FROM mind.sources s WHERE id=$1",[next.r.source_id]))[0].ok).toBe(false);
+}));

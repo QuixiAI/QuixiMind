@@ -95,3 +95,19 @@ test("Git remote identity discards userinfo, query and transport", async () => {
   expect(remoteIdentity("git@HOST:org/project.git")).toBe("host/org/project");
   expect(remoteIdentity("https://me:secret@host/org/project.git?key=value")).toBe("host/org/project");
 });
+
+test("an embedded writer excludes concurrent opens and releases on close", async ()=>{
+  const temp=await mkdtemp(join(tmpdir(),"qm-writer-"));
+  const original={...process.env};
+  Object.assign(process.env,{QUIXIMIND_ENGINE:"pglite",QUIXIMIND_DATA_DIR:join(temp,"db")});
+  try {
+    const db=await openMindDb();
+    try { await expect(openMindDb()).rejects.toThrow("already open"); }
+    finally { await db.close(); }
+    const reopened=await openMindDb();
+    await reopened.close();
+  } finally {
+    for(const k of ["QUIXIMIND_ENGINE","QUIXIMIND_DATA_DIR"]) if(original[k]===undefined) delete process.env[k];else process.env[k]=original[k];
+    await rm(temp,{recursive:true,force:true});
+  }
+},15000);

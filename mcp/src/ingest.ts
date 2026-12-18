@@ -502,7 +502,7 @@ function parseArgs(argv: string[]) {
 
   if (!target) {
     console.error(
-      "Usage: bun run ingest <file-or-dir> [--tenant <id>] [--owner <id>|--shared] [--namespace <ns>] [--embed|--no-embed] [--force] [--sync]"
+      "Usage: bun run ingest <file-or-dir> [--tenant <id>] [--owner <id>|--shared] [--namespace <ns>] [--embed|--no-embed] [--force] [--sync] [--watch] [--project id]"
     );
     process.exit(1);
   }
@@ -530,7 +530,7 @@ export async function ingestFiles(argv: string[], sharedDb?: Awaited<ReturnType<
       const [blocked] = await tx.query("SELECT mind.suppressed($1,'root',$2) blocked", [namespace,root]);
       if (blocked.blocked) throw new Error("This folder has been permanently forgotten");
       await tx.query(`INSERT INTO mind.roots(namespace,root,path,project_id) VALUES($1,$2,$3,$4)
-        ON CONFLICT(tenant_id,owner_id,namespace,root) DO UPDATE SET project_id=excluded.project_id`,
+        ON CONFLICT(tenant_id,owner_id,namespace,root) DO UPDATE SET project_id=excluded.project_id, path=excluded.path`,
         [namespace, root, rootDir, project]);
       await tx.query(`UPDATE mind.sources SET metadata=metadata||jsonb_build_object('project_id',$3::text)
         WHERE tenant_id=mind.current_tenant() AND owner_id IS NOT DISTINCT FROM mind.current_owner()
@@ -621,10 +621,10 @@ export async function watchFolder(args: string[], db: Awaited<ReturnType<typeof 
   if (!(await stat(target)).isDirectory()) throw new Error("--watch requires a directory");
   let due = 0;
   let failures = 0;
-  let watcher;
+  let watcher: ReturnType<typeof watch> | undefined;
   try {
     watcher = watch(target, { recursive: true }, () => { due = Date.now() + 1500; });
-    watcher.on("error", () => { due = 0; });
+    watcher.on("error", () => { watcher?.close(); watcher = undefined; due = 0; });
   } catch { console.error("Native watch unavailable. Polling."); }
   try {
     while (!signal.aborted) {

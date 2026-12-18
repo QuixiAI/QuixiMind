@@ -43,6 +43,10 @@ DECLARE
     own text := mind.current_owner();
     targets uuid[];
     locations text[];
+    reminders uuid[];
+    jobs bigint[];
+    desk uuid[];
+    links uuid[];
     versions text;
     signature text;
     preview jsonb;
@@ -56,7 +60,7 @@ BEGIN
                   WHEN 'participant' THEN 'participant_id' ELSE 'uri' END;
     IF confirmation IS NOT NULL THEN
         LOCK TABLE mind.sources,mind.source_chunks,mind.memories,mind.origins,mind.intents,
-          mind.operations,mind.memory_sources,mind.edges,mind.desk_items IN SHARE ROW EXCLUSIVE MODE;
+          mind.operations,mind.memory_sources,mind.edges,mind.desk_items,mind.embedding_queue,mind.belief_events IN SHARE ROW EXCLUSIVE MODE;
     END IF;
     WITH RECURSIVE
     src AS (SELECT * FROM mind.sources WHERE tenant_id=tenant AND namespace=ns AND owner_id IS NOT DISTINCT FROM own),
@@ -88,14 +92,30 @@ BEGIN
     )
     SELECT coalesce(array_agg(id ORDER BY id),'{}'),coalesce(array_agg(uri) FILTER(WHERE uri IS NOT NULL),'{}'),
       string_agg(id::text||version,',' ORDER BY id) INTO targets,locations,versions FROM nodes JOIN closure USING(id);
-    signature := mind._sha256_hex(jsonb_build_array(tenant,own,ns,kind_arg,val,versions,
-      (SELECT jsonb_agg(to_jsonb(i)-'embedding' ORDER BY id) FROM mind.intents i WHERE memory_id=ANY(targets)),
+    SELECT coalesce(array_agg(id ORDER BY id),'{}') INTO reminders FROM mind.intents
+      WHERE tenant_id=tenant AND namespace=ns AND owner_id IS NOT DISTINCT FROM own
+       AND (memory_id=ANY(targets) OR (kind_arg='session' AND session_id=val));
+    SELECT coalesce(array_agg(id ORDER BY id),'{}') INTO jobs FROM mind.embedding_queue
+      WHERE target_id=ANY(targets) AND tenant_id=tenant;
+    SELECT coalesce(array_agg(id ORDER BY id),'{}') INTO links FROM mind.edges
+      WHERE tenant_id=tenant AND namespace=ns AND owner_id IS NOT DISTINCT FROM own
+        AND (origin_id=ANY(targets) OR src_id=ANY(locations) OR dst_id=ANY(locations)
+          OR src_id=ANY(targets::text[]) OR dst_id=ANY(targets::text[]));
+    SELECT coalesce(array_agg(id ORDER BY id),'{}') INTO desk FROM mind.desk_items
+      WHERE tenant_id=tenant AND owner_id IS NOT DISTINCT FROM own
+        AND (memory_id=ANY(targets) OR source_chunk_id=ANY(targets) OR (kind_arg='session' AND session_id=val AND
+          (memory_id IN (SELECT id FROM mind.memories WHERE namespace=ns)
+          OR source_chunk_id IN (SELECT c.id FROM mind.source_chunks c JOIN mind.sources s ON c.source_id=s.id WHERE s.namespace=ns))));
+    signature := mind._sha256_hex(jsonb_build_array(tenant,own,ns,kind_arg,val,versions,jobs,
+      (SELECT jsonb_agg(to_jsonb(i)-'embedding' ORDER BY id) FROM mind.intents i WHERE id=ANY(reminders)),
+      (SELECT jsonb_agg(to_jsonb(d)-'last_accessed_at' ORDER BY id) FROM mind.desk_items d WHERE id=ANY(desk)),
+      (SELECT jsonb_agg(to_jsonb(e) ORDER BY id) FROM mind.edges e WHERE id=ANY(links)),
       (SELECT jsonb_agg(id ORDER BY id) FROM mind.belief_events WHERE memory_id=ANY(targets)))::text);
     preview := jsonb_build_object('count',cardinality(targets),'ids',targets,'fingerprint',signature,
-      'sources',cardinality(locations),'intents',(SELECT count(*) FROM mind.intents WHERE memory_id=ANY(targets)),
-      'jobs',(SELECT count(*) FROM mind.embedding_queue WHERE target_id=ANY(targets) AND tenant_id=tenant));
+      'sources',cardinality(locations),'intents',cardinality(reminders),'intent_ids',reminders,
+      'jobs',cardinality(jobs),'job_ids',jobs,'desk_ids',desk,'edge_ids',links);
     IF confirmation IS NULL THEN RETURN preview; END IF;
-    IF confirmation<>signature OR cardinality(targets)=0 THEN RAISE EXCEPTION 'empty or stale preview'; END IF;
+    IF confirmation<>signature OR cardinality(targets)+cardinality(desk)+cardinality(reminders)=0 THEN RAISE EXCEPTION 'empty or stale preview'; END IF;
     INSERT INTO mind.suppression(namespace,digest,receipt)
       VALUES(ns,mind._sha256_hex(jsonb_build_array(kind_arg,val)::text),signature) ON CONFLICT DO NOTHING;
     IF kind_arg='source' THEN
@@ -104,18 +124,16 @@ BEGIN
     END IF;
     DELETE FROM mind.embedding_queue WHERE tenant_id=tenant AND target_id=ANY(targets);
     DELETE FROM mind.belief_events WHERE tenant_id=tenant AND memory_id=ANY(targets);
-    DELETE FROM mind.edges WHERE tenant_id=tenant AND namespace=ns AND owner_id IS NOT DISTINCT FROM own
-      AND (origin_id=ANY(targets) OR src_id=ANY(locations) OR dst_id=ANY(locations)
-         OR src_id=ANY(targets::text[]) OR dst_id=ANY(targets::text[]));
+    DELETE FROM mind.edges WHERE id=ANY(links);
     DELETE FROM mind.memory_neighborhoods WHERE tenant_id=tenant AND memory_id IN
       (SELECT id FROM mind.memories WHERE tenant_id=tenant AND namespace=ns AND owner_id IS NOT DISTINCT FROM own);
-    DELETE FROM mind.desk_items WHERE tenant_id=tenant AND owner_id IS NOT DISTINCT FROM own
-      AND (memory_id=ANY(targets) OR source_chunk_id=ANY(targets) OR (kind_arg='session' AND session_id=val AND
-        (memory_id IN (SELECT id FROM mind.memories WHERE namespace=ns)
-          OR source_chunk_id IN (SELECT c.id FROM mind.source_chunks c JOIN mind.sources s ON c.source_id=s.id WHERE s.namespace=ns))));
+    DELETE FROM mind.desk_items WHERE id=ANY(desk);
     DELETE FROM mind.operations WHERE tenant_id=tenant AND namespace=ns AND owner_id IS NOT DISTINCT FROM own
-      AND (ids && targets OR ids && ARRAY(SELECT id FROM mind.intents WHERE memory_id=ANY(targets)));
+      AND (ids && targets OR ids && reminders);
+    DELETE FROM mind.intents WHERE id=ANY(reminders);
     DELETE FROM mind.origins WHERE tenant_id=tenant AND child_id=ANY(targets);
+    UPDATE mind.source_chunks SET metadata=metadata-'promoted_memory_id'
+      WHERE tenant_id=tenant AND owner_id IS NOT DISTINCT FROM own AND metadata->>'promoted_memory_id'=ANY(targets::text[]);
     DELETE FROM mind.memories WHERE tenant_id=tenant AND id=ANY(targets);
     DELETE FROM mind.source_chunks WHERE tenant_id=tenant AND id=ANY(targets);
     DELETE FROM mind.sources WHERE tenant_id=tenant AND id=ANY(targets);

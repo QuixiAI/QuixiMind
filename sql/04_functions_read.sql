@@ -139,10 +139,11 @@ RETURNS JSONB LANGUAGE plpgsql IMMUTABLE AS $$
 DECLARE
     v_context BOOLEAN := COALESCE((p_opts->>'context')::boolean, false);
     v_local BOOLEAN := COALESCE((p_opts->>'local_rerank')::boolean, true);
+    v_diverse boolean := v_context OR coalesce((p_opts->>'mmr')::boolean,false) OR coalesce((p_opts->>'dedup')::boolean,false);
     v_results JSONB;
     v_parts tsquery[] := CASE WHEN v_local THEN mind._query_parts(p_query) END;
 BEGIN
-    IF NOT v_context AND NOT v_local THEN
+    IF NOT v_diverse AND NOT v_local THEN
         RETURN (SELECT COALESCE(jsonb_agg(hit ORDER BY i), '[]'::jsonb)
                 FROM jsonb_array_elements(p_pool) WITH ORDINALITY t(hit,i) WHERE i <= p_limit);
     END IF;
@@ -189,16 +190,16 @@ BEGIN
                 OR (matches >= 2 AND coverage >= 0.6 AND (cosine >= 0.55 OR kind = 'keyword_exact'))
             )
         )
-        ORDER BY priority DESC, local_score DESC, pos LIMIT 100
+        ORDER BY priority DESC, local_score DESC, pos LIMIT CASE WHEN v_diverse THEN 100 ELSE p_limit END
     )
     SELECT COALESCE(jsonb_agg(
         CASE WHEN v_local THEN hit || jsonb_build_object('rerank_score', round(local_score::numeric, 6))
              ELSE hit END ORDER BY priority DESC, local_score DESC, pos
     ), '[]'::jsonb) INTO v_results FROM ranked;
-    IF v_context OR coalesce((p_opts->>'mmr')::boolean,false) OR coalesce((p_opts->>'dedup')::boolean,false) THEN
+    IF v_diverse THEN
         RETURN mind.diversify(v_results,p_limit,coalesce((p_opts->>'mmr')::boolean,v_context),coalesce((p_opts->>'lambda')::float,0.7));
     END IF;
-    RETURN (SELECT coalesce(jsonb_agg(h ORDER BY i),'[]') FROM jsonb_array_elements(v_results) WITH ORDINALITY x(h,i) WHERE i<=p_limit);
+    RETURN v_results;
 END;
 $$;
 
@@ -561,6 +562,7 @@ CREATE OR REPLACE FUNCTION mind.search_sources(
 ) RETURNS JSONB LANGUAGE plpgsql
 -- Plan for the current search so inactive graph, code and vector branches
 -- can be removed even after repeated calls on a pooled connection.
+SET jit = off
 SET plan_cache_mode = force_custom_plan AS $$
 DECLARE
     v_namespace   TEXT  := COALESCE(NULLIF(p_opts->>'namespace', ''), 'default');
@@ -569,6 +571,14 @@ DECLARE
     v_limit       INT   := LEAST(100, GREATEST(1, COALESCE((p_opts->>'limit')::int, 10)));
     v_pattern TEXT := CASE WHEN length(btrim(p_query_text)) >= 3 THEN '%' || btrim(p_query_text) || '%' END;
     v_lookup TEXT;
+    -- With RLS the text operators cannot use GIN before the policy check.
+    -- Use byte folding for ASCII code only, preserving locale-aware matching
+    -- for multilingual text and the indexed path on embedded databases.
+    v_tenant text := mind.current_tenant();
+    v_owner text := mind.current_owner();
+    v_local_access boolean := mind.current_principal() IS NULL;
+    v_ascii_scan boolean := row_security_active('mind.source_chunks'::regclass)
+        AND length(p_query_text)=octet_length(p_query_text) AND lower('I')='i';
     v_terms tsquery;
     v_excluded_prefixes TEXT[] := mind._excluded_prefixes();
     v_context_tokens INT := LEAST(4096, GREATEST(0, COALESCE((p_opts->>'context_tokens')::int, 1024)));
@@ -659,18 +669,18 @@ BEGIN
     live_sources AS (
         SELECT s.id, s.owner_id, s.uri, s.source_kind, s.mime_type, s.title, s.trust, s.aliases, s.updated_at
         FROM mind.sources s
-        WHERE s.tenant_id = mind.current_tenant() AND s.namespace = v_namespace
-          AND (mind.current_owner() IS NULL OR s.owner_id IS NULL OR s.owner_id = mind.current_owner())
+        WHERE s.tenant_id = v_tenant AND s.namespace = v_namespace
+          AND (v_owner IS NULL OR s.owner_id IS NULL OR s.owner_id = v_owner)
           AND s.deleted_at IS NULL
           AND (NOT v_context OR mind.source_eligible(s))
           AND ((NOT v_context AND NOT p_opts ? 'project_id') OR s.metadata->>'project_id' IS NOT DISTINCT FROM p_opts->>'project_id')
           AND (v_source_kind IS NULL OR s.source_kind = v_source_kind)
           AND NOT (s.uri ^@ ANY(v_excluded_prefixes))
-          AND mind.can_access_uri(s.uri)
+          AND (v_local_access OR mind.can_access_uri(s.uri))
           AND (
               v_scope = 'all'
               OR (v_scope = 'shared'  AND s.owner_id IS NULL)
-              OR (v_scope = 'private' AND s.owner_id IS NOT NULL AND s.owner_id = mind.current_owner())
+              OR (v_scope = 'private' AND s.owner_id IS NOT NULL AND s.owner_id = v_owner)
           )
     ),
     -- Resolve both ends through the same visible source set. A source edge
@@ -698,7 +708,7 @@ BEGIN
             FROM mind.edges e JOIN live_sources s
               ON s.uri = CASE WHEN e.src_id = w.uri THEN e.dst_id ELSE e.src_id END
              AND s.owner_id IS NOT DISTINCT FROM w.owner_id
-            WHERE e.tenant_id = mind.current_tenant() AND e.namespace = v_namespace
+            WHERE e.tenant_id = v_tenant AND e.namespace = v_namespace
               AND e.owner_id IS NOT DISTINCT FROM w.owner_id
               AND e.src_type = 'source' AND e.dst_type = 'source'
               AND e.rel_type = substr(v_via[w.depth + 1],2)
@@ -713,7 +723,7 @@ BEGIN
         SELECT a.name, a.origin AS anchor_uri, a.uri AS last_uri, a.links, a.visited, e.owner_id, e.rel_type, LEAST(e.weight, a.weight) AS weight,
                CASE WHEN e.src_id = a.uri THEN e.dst_id ELSE e.src_id END AS uri
         FROM walk a
-        JOIN mind.edges e ON e.tenant_id = mind.current_tenant() AND e.namespace = v_namespace
+        JOIN mind.edges e ON e.tenant_id = v_tenant AND e.namespace = v_namespace
           AND e.owner_id IS NOT DISTINCT FROM a.owner_id
           AND e.src_type = 'source' AND e.dst_type = 'source'
           AND a.depth = cardinality(v_via) AND e.src_id <> e.dst_id
@@ -730,7 +740,7 @@ BEGIN
         CROSS JOIN LATERAL jsonb_array_elements(n.links || jsonb_build_object(
             'anchor', n.last_uri, 'relation', n.rel_type, 'target', n.uri
         )) WITH ORDINALITY AS path(link,ord)
-        WHERE NOT s.uri = ANY(n.visited)
+        WHERE v_anchors IS NOT NULL AND NOT s.uri = ANY(n.visited)
         GROUP BY s.id
         HAVING count(DISTINCT n.name) = cardinality(v_anchors)
            AND count(DISTINCT n.anchor_uri) >= cardinality(v_anchors)
@@ -740,7 +750,7 @@ BEGIN
     callee_bodies AS MATERIALIZED (
         SELECT c.source_id, c.language, c.content
         FROM mind.source_chunks c
-        WHERE v_action = 'callee' AND c.tenant_id = mind.current_tenant()
+        WHERE v_action = 'callee' AND c.tenant_id = v_tenant
           AND lower(c.symbol_name) = lower(v_symbol)
           AND (v_language IS NULL OR c.language = v_language)
           AND (v_modality IS NULL OR c.modality = v_modality)
@@ -767,23 +777,26 @@ BEGIN
           AND (
               sc.search_vector @@ v_terms
               OR (v_parts IS NOT NULL AND sc.search_vector @@ ANY(v_parts))
-              OR sc.content ILIKE COALESCE(v_lookup, v_pattern)
+              OR CASE WHEN v_ascii_scan AND sc.language IS NOT NULL AND length(sc.content)=octet_length(sc.content)
+                 THEN sc.content COLLATE "C" ILIKE COALESCE(v_lookup,v_pattern)
+                 ELSE sc.content ILIKE COALESCE(v_lookup, v_pattern) END
               OR (v_lookup IS NULL AND v_action IN ('caller','reference','import')
                   AND sc.content ILIKE '%' || v_symbol || '%')
-              OR (sc.tenant_id = mind.current_tenant() AND sc.symbol_name IS NOT NULL
+              OR (sc.tenant_id = v_tenant AND sc.symbol_name IS NOT NULL
                   AND lower(sc.symbol_name) = lower(btrim(p_query_text)))
           )
     ),
     code_candidates AS MATERIALIZED (
         SELECT c.id, c.source_id, c.chunk_index, c.symbol_name, c.language, c.modality, c.content
         FROM mind.source_chunks c
-        WHERE v_action = 'definition' AND c.tenant_id = mind.current_tenant()
+        WHERE v_action = 'definition' AND c.tenant_id = v_tenant
           AND lower(c.symbol_name) = lower(v_symbol)
         UNION ALL
         SELECT c.id, c.source_id, c.chunk_index, c.symbol_name, c.language, c.modality, c.content
         FROM text_candidates c
-        WHERE v_action IN ('caller','reference','import') AND c.tenant_id = mind.current_tenant()
-          AND c.content ILIKE '%' || replace(v_symbol, '_', '\_') || '%'
+        WHERE v_action IN ('caller','reference','import') AND c.tenant_id = v_tenant
+          -- The final identifier regexp already checks literal underscores.
+          AND (v_action<>'import' OR c.content ILIKE '%' || replace(v_symbol, '_', '\_') || '%')
           AND lower(c.symbol_name) IS DISTINCT FROM lower(v_symbol)
         UNION ALL
         SELECT c.id, c.source_id, c.chunk_index, c.symbol_name, c.language, c.modality, c.content
@@ -791,29 +804,42 @@ BEGIN
           ON lower(c.symbol_name) = lower(d.name) AND c.symbol_name = d.name
           AND c.language IS NOT DISTINCT FROM d.language
           AND c.owner_id IS NOT DISTINCT FROM d.owner_id
-        WHERE v_action = 'callee' AND c.tenant_id = mind.current_tenant()
+        WHERE v_action = 'callee' AND c.tenant_id = v_tenant
     ),
     qualifiers AS MATERIALIZED (
         SELECT source_id, language, min(chunk_index) AS first_chunk
         FROM mind.source_chunks
-        WHERE v_qualifier IS NOT NULL AND tenant_id = mind.current_tenant()
+        WHERE v_qualifier IS NOT NULL AND tenant_id = v_tenant
           AND lower(symbol_name) = lower(v_qualifier)
         GROUP BY source_id, language
+    ),
+    -- Strip comments once per surviving candidate, including references
+    -- that need both the call and the bare-identifier matcher.
+    bodies AS MATERIALIZED (
+        SELECT c.id, c.source_id, c.chunk_index, c.symbol_name,
+          CASE WHEN v_action IN ('import','caller','reference') THEN mind._code_body(c.content) END AS body
+        FROM code_candidates c
+        LEFT JOIN qualifiers q ON q.source_id = c.source_id AND q.language = c.language
+        WHERE (v_language IS NULL OR c.language = v_language)
+          AND (v_modality IS NULL OR c.modality = v_modality)
+          AND (v_qualifier IS NULL OR q.first_chunk <= c.chunk_index)
+          -- Reject substring-only hits before stripping comments. A comment
+          -- can separate an identifier and parenthesis across lines.
+          AND (v_action NOT IN ('caller','reference') OR
+            (c.content ~* ('\m' || v_symbol || '\M') AND
+             (v_action='reference' OR c.content ~* ('\m' || v_symbol || '\s*\(')
+               OR c.content ~ '(//|#|--|/\*)')))
     ),
     code_matches AS MATERIALIZED (
         SELECT c.id, c.source_id, c.chunk_index,
             CASE
                 WHEN v_action = 'callee' THEN 'code_dependency'
                 WHEN v_action = 'definition' AND lower(c.symbol_name) = lower(v_symbol) THEN 'code_definition'
-                WHEN v_action = 'import' AND mind._code_body(c.content) ~* ('\m(import|from|require|use)\M[^\n]*\m' || v_symbol || '\M') THEN 'code_dependency'
-                WHEN v_action IN ('caller','reference') AND mind._code_body(c.content) ~* ('\m' || v_symbol || '\s*\(') THEN 'code_call'
-                WHEN v_action = 'reference' AND mind._code_body(c.content) ~* ('\m' || v_symbol || '\M') THEN 'code_reference'
+                WHEN v_action = 'import' AND c.body ~* ('\m(import|from|require|use)\M[^\n]*\m' || v_symbol || '\M') THEN 'code_dependency'
+                WHEN v_action IN ('caller','reference') AND c.body ~* ('\m' || v_symbol || '\s*\(') THEN 'code_call'
+                WHEN v_action = 'reference' AND c.body ~* ('\m' || v_symbol || '\M') THEN 'code_reference'
             END AS kind
-        FROM code_candidates c
-        LEFT JOIN qualifiers q ON q.source_id = c.source_id AND q.language = c.language
-        WHERE (v_language IS NULL OR c.language = v_language)
-          AND (v_modality IS NULL OR c.modality = v_modality)
-          AND (v_qualifier IS NULL OR q.first_chunk <= c.chunk_index)
+        FROM bodies c
     ),
     -- Reduce to one match per source before joining the visible code sources
     -- in fused. No global limit is applied until visibility has been checked.
@@ -860,7 +886,7 @@ BEGIN
             ) AS fts_score
         FROM text_candidates sc
         JOIN live_sources ls ON ls.id = sc.source_id
-        WHERE sc.tenant_id = mind.current_tenant()
+        WHERE sc.tenant_id = v_tenant
           AND (v_action IS NULL OR v_action NOT IN ('caller','reference','import')
                OR sc.search_vector @@ v_terms
                OR sc.content ILIKE v_pattern
@@ -967,7 +993,9 @@ BEGIN
             ORDER BY chunk_index ASC
             LIMIT 1
         ) first_c ON true
-        WHERE (NOT COALESCE(p_opts ? 'relation_path',false) OR g.source_id IS NOT NULL)
+        WHERE (ca.id IS NOT NULL OR v.source_id IS NOT NULL OR f.source_id IS NOT NULL
+               OR n.source_id IS NOT NULL OR g.source_id IS NOT NULL)
+          AND (NOT COALESCE(p_opts ? 'relation_path',false) OR g.source_id IS NOT NULL)
           AND (NOT v_context OR NOT COALESCE((p_opts->'seen_uris') ? ls.uri, false))
           AND (ca.id IS NOT NULL OR v.source_id IS NOT NULL OR f.source_id IS NOT NULL
                OR first_c.id IS NOT NULL

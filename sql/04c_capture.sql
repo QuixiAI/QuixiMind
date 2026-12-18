@@ -27,10 +27,12 @@ DECLARE
     op text;
     item record;
     triggers text[];
+    chars_left int := 3*least(16000,greatest(0,coalesce((opts->>'token_budget')::int,16000)));
 BEGIN
     IF NOT mind.can_access_namespace(ns) THEN RAISE EXCEPTION 'namespace denied'; END IF;
     IF action<>'list' THEN PERFORM mind.require_write_access(ns); END IF;
     IF action='create' THEN
+        IF mind.suppressed(ns,'session',opts->>'session_id') THEN RAISE EXCEPTION 'suppressed origin'; END IF;
         SELECT array_agg(DISTINCT lower(trim(k))) INTO triggers FROM jsonb_array_elements_text(opts->'keywords') k
             WHERE length(trim(k)) BETWEEN 2 AND 100;
         IF triggers IS NULL OR cardinality(triggers)>20 OR NOT EXISTS (SELECT FROM mind.memories m WHERE m.id=mid
@@ -49,7 +51,7 @@ BEGIN
         op := 'turn/'||mind._sha256_hex(jsonb_build_array(proj,opts->>'session_id',opts->>'channel',opts->>'turn_id')::text);
         INSERT INTO mind.operations(namespace,key) VALUES(ns,op) ON CONFLICT DO NOTHING;
         IF FOUND THEN
-            FOR item IN SELECT i.id, greatest(
+            FOR item IN SELECT i.id,length(to_jsonb(i.message)::text)+190 AS cost, greatest(
                 CASE WHEN EXISTS (SELECT FROM unnest(i.keywords) k WHERE strpos(lower(opts->>'query'),k)>0)
                      THEN 1 ELSE 0 END, 1-(i.embedding <=> vec)) AS score
               FROM mind.intents i WHERE i.tenant_id=mind.current_tenant() AND i.namespace=ns
@@ -57,9 +59,12 @@ BEGIN
               AND (i.session_id IS NULL OR i.session_id=opts->>'session_id') AND (i.channel IS NULL OR i.channel=opts->>'channel')
               AND i.status IN ('armed','fired') AND i.remaining>0 AND i.expires_at>now()
               AND (i.last_fired IS NULL OR i.last_fired<=now()-interval '24 hours') AND mind.eligible(i.memory_id)
-              ORDER BY score DESC,i.id LIMIT 3 FOR UPDATE LOOP
+              ORDER BY score DESC,i.id LIMIT 20 FOR UPDATE LOOP
+                EXIT WHEN cardinality(delivered)>=least(3,coalesce((opts->>'delivery_limit')::int,3));
+                CONTINUE WHEN item.cost>chars_left;
                 EXIT WHEN item.score<0.65;
                 UPDATE mind.intents SET remaining=remaining-1,status='fired',last_fired=now() WHERE id=item.id;
+                chars_left := chars_left-item.cost;
                 delivered := delivered || item.id;
             END LOOP;
             UPDATE mind.operations SET ids=delivered WHERE tenant_id=mind.current_tenant() AND namespace=ns
@@ -93,7 +98,7 @@ DECLARE
     ns text := coalesce(opts->>'namespace','default');
     sess text := nullif(trim(opts->>'session_id'),'');
     project text := opts->>'project_id';
-    op text := 'flush/'||mind._sha256_hex(jsonb_build_array(sess,project,opts->>'flush_id')::text);
+    op text := 'flush/'||mind._sha256_hex(jsonb_build_array(project,opts->>'flush_id')::text);
     fact jsonb;
     evidence jsonb;
     refs jsonb;
@@ -105,6 +110,9 @@ DECLARE
     meta jsonb := jsonb_strip_nulls(jsonb_build_object('project_id',project,'session_id',sess,'participant_id',opts->>'participant_id'));
 BEGIN
     PERFORM mind.require_write_access(ns);
+    PERFORM mind.require_admin();
+    IF mind.suppressed(ns,'session',sess) OR mind.suppressed(ns,'participant',opts->>'participant_id')
+      THEN RAISE EXCEPTION 'suppressed origin'; END IF;
     IF sess IS NULL OR nullif(trim(opts->>'flush_id'),'') IS NULL OR jsonb_array_length(opts->'facts') NOT BETWEEN 1 AND 24
        OR opts->'facts' IS NULL THEN RAISE EXCEPTION 'invalid flush'; END IF;
     INSERT INTO mind.operations(namespace,key) VALUES(ns,op) ON CONFLICT DO NOTHING;
@@ -157,6 +165,10 @@ BEGIN
               THEN 'goal' ELSE 'semantic' END::mind.memory_type,p_trust:='agent_inferred',p_source_refs:=refs,p_namespace:=ns,
               p_embedding:=(fact->>'embedding')::vector,p_metadata:=meta||jsonb_build_object('capture_kind',kind),
               p_actor:='host-flush')->>'memory_id')::uuid;
+        END IF;
+        IF nullif(opts->>'participant_id','') IS NOT NULL THEN
+          INSERT INTO mind.origins VALUES(mind.current_tenant(),mind.current_owner(),ns,mid,'participant_id',opts->>'participant_id',NULL)
+            ON CONFLICT DO NOTHING;
         END IF;
         IF kind='correction' AND fact ? 'corrects' AND mind.eligible(mid) THEN
             related := (fact->>'corrects')::uuid;

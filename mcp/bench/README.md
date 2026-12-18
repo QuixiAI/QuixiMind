@@ -169,3 +169,28 @@ for dataset in "$DATA/long.json" "$DATA/dev.json" test/fixtures/longmemeval-{min
 done
 bun src/cli.ts eval brainbench --suite know-to-ask,push --harness openclaw --out "$DATA/g-brainbench.json"
 ```
+
+## Automatic memory regression checks
+
+The December 18 development pass used EmbeddingGemma 2 with the supplied GBrain fixtures. PGlite and PostgreSQL 16 both returned 38/38 first-place relational hits, all required sessions for 5/5 mini and 10/10 nightly questions, and zero BrainBench failures across 149 turns and 96 push cases. BrainBench used `--context --context-limit=10`. This exercises automatic source selection. The combined context budget, provenance and reminder behavior have separate integration tests.
+
+The larger keyless development samples retrieved all required sessions in 30/93 scored LoCoMo questions (stride 5) and 4/46 scored LongMemEval questions (stride 10). At least one required session appeared for 32/93 and 12/46 respectively. The small hybrid fixtures do not establish comparable accuracy on these larger datasets.
+
+For a matched keyless component comparison, point `OPENCLAW_ROOT` at the OpenClaw checkout and `GBRAIN_ROOT` at GBrain. The adapter reads both checkouts without installing into them.
+
+```sh
+for suite in mini nightly; do
+  bun bench/gbrain.mjs "$suite"
+  bun bench/openclaw.mjs "$suite"
+done
+```
+
+| All required sessions at five | Mini | Nightly |
+| --- | ---: | ---: |
+| QuixiMind keyless | 4/5 | 3/10 |
+| OpenClaw components with SQLite FTS5 | 5/5 | 10/10 |
+| QuixiMind hybrid | 5/5 | 10/10 |
+
+The OpenClaw adapter uses the checkout's Markdown chunker (400 tokens, 80 overlap), keyword plan, BM25 score conversion and MMR (0.7) with a 50-row SQLite FTS5 pool. It uses the same GBrain session mapping and scorer as QuixiMind. This isolates retrieval components and omits gateway behavior, native provider orchestration and answer generation. No host-model quality score was measured. Deep-recall tests use a scripted planner for control flow and citation checks.
+
+In the same development pass, the keyless code suite covered 4,983 files, 91,162 leaf chunks and 30 questions. Both engines answered 10/30 at 21.2% mean precision at five. The 30 calls took 2.47 seconds on embedded PGlite and 18.03 seconds on a preloaded PostgreSQL 16 database under the app role with RLS enabled. Both returned the same top-five sets. The two sync files in `blast-001` traded positions between engines. Timings exclude ingestion and vary with server settings and system load.

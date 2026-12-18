@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -60,16 +61,17 @@ async function initPgliteSchema(pg: PGlite): Promise<void> {
     // mind.config does not exist yet — fresh DB
   }
 
-  for (const item of contents) {
-    await pg.exec(item.sql);
-  }
-
-  await pg.query(
-    `INSERT INTO mind.config (tenant_id, key, value, description)
+  // Publish the new hash and schema together. Failed upgrades leave the
+  // previous database available for a corrected bundle.
+  await pg.transaction(async tx => {
+    for (const item of contents) await tx.exec(item.sql);
+    await tx.query(
+      `INSERT INTO mind.config (tenant_id, key, value, description)
      VALUES ('default', 'pglite.schema_hash', to_jsonb($1::text), 'Auto-migration hash for embedded PGLite')
      ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
-    [desiredHash]
-  );
+      [desiredHash]
+    );
+  });
 }
 
 export async function openMindDb(embeddingModel = ""): Promise<MindDb> {
@@ -118,6 +120,15 @@ export async function openMindDb(embeddingModel = ""): Promise<MindDb> {
     await mkdir(dirname(dataDir), { recursive: true });
   }
 
+  // Hold an OS-backed exclusive file lock for the lifetime of the writer.
+  // This empty file contains no memory data. The OS releases it on a crash.
+  const lock = dataDir === "memory://" ? null : new Database(resolve(dataDir) + ".writer-lock");
+  try {
+    lock?.exec("BEGIN EXCLUSIVE");
+  } catch {
+    lock?.close();
+    throw new Error("This PGlite directory is already open. Use QUIXIMIND_WATCH on the running service or stop it first.");
+  }
   const pg = await PGlite.create({
     dataDir: dataDir === "memory://" ? undefined : dataDir,
     ...(runtimeDir ? {
@@ -128,8 +139,13 @@ export async function openMindDb(embeddingModel = ""): Promise<MindDb> {
         pg_trgm: pathToFileURL(join(runtimeDir, "pg_trgm.tar.gz")),
       },
     } : { extensions: { vector, pg_trgm } }),
-  });
-  await initPgliteSchema(pg);
+  }).catch(err => { lock?.close(); throw err; });
+  try {
+    await initPgliteSchema(pg);
+  } catch (err) {
+    try { await pg.close(); } finally { lock?.close(); }
+    throw err;
+  }
 
   return {
     kind: "pglite",
@@ -161,7 +177,7 @@ export async function openMindDb(embeddingModel = ""): Promise<MindDb> {
       });
     },
     async close() {
-      await pg.close();
+      try { await pg.close(); } finally { lock?.close(); }
     },
   };
 }

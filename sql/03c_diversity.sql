@@ -13,10 +13,10 @@ BEGIN
         FROM jsonb_array_elements(pool) WITH ORDINALITY x(h,i) WHERE i<=100
     ), unique_hits AS (
         SELECT min(i) pos, (jsonb_agg(h ORDER BY i)->0) || jsonb_build_object('citations',
-            jsonb_agg(jsonb_strip_nulls(jsonb_build_object('uri',h->>'uri','memory_id',h->>'memory_id',
+            jsonb_agg(DISTINCT loc)) hit, body, max(relevance) r
+        FROM docs CROSS JOIN LATERAL jsonb_array_elements(coalesce(h->'citations',jsonb_build_array(jsonb_strip_nulls(jsonb_build_object('uri',h->>'uri','memory_id',h->>'memory_id',
               'source_id',h->>'source_id','chunk_id',h->>'chunk_id','line_start',h->'line_start','line_end',h->'line_end',
-              'source_refs',h->'source_refs')) ORDER BY i)) hit, body, max(relevance) r
-        FROM docs GROUP BY body
+              'source_refs',h->'source_refs'))))) loc GROUP BY body
     )
     SELECT jsonb_agg(jsonb_build_object('hit',hit,'rank',pos,
         'r',r/coalesce(nullif(peak,0),1),'penalty',0,

@@ -9,7 +9,10 @@ const qm = process.argv[2];
 async function run(...args: string[]) {
   const p = Bun.spawn([qm, ...args], {
     cwd: dir, stdout: "pipe", stderr: "inherit",
-    env: { ...process.env, QUIXIMIND_DATA_DIR: join(dir, "db"), QUIXIMIND_ENGINE: "pglite",
+    env: { ...process.env,
+      ...(["roots","context","forget-origin","intent"].includes(args[0]) || args.includes("--no-embed")
+        ? { QUIXIMIND_EMBEDDING_URL: "off" } : {}),
+      QUIXIMIND_DATA_DIR: join(dir, "db"), QUIXIMIND_ENGINE: "pglite",
       HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" },
   });
   const out = await new Response(p.stdout).text();
@@ -29,6 +32,21 @@ try {
   const image = await run("search", "--image", "inputs/sample.ppm", "--modality", "text");
   assert.equal(image.results[0].uri, "sample.txt");
   assert.ok(image.results[0].cosine > 0);
+  await Bun.write(join(dir,"inputs/notes.md"),"# Nightingale\nBirdsong in June");
+  await run("ingest","inputs","--project","garden","--no-embed");
+  const context=()=>run("context","Nightingale","--project","garden");
+  assert.equal((await context()).count,0);
+  await run("roots","trust","inputs");
+  assert.equal((await context()).count,1);
+  await run("roots","untrust","inputs");
+  assert.equal((await context()).count,0);
+  const preview=await run("forget-origin","--source","notes.md","--dry-run");
+  assert.ok(preview.count>=2);
+  const erased=await run("forget-origin","--source","notes.md","--confirm",preview.fingerprint);
+  assert.equal(erased.removed,preview.count);
+  const rescan=await run("ingest","inputs","--project","garden","--no-embed");
+  assert.equal(rescan.ingested,0);
+  assert.deepEqual(await run("intent","list"),[]);
 } finally {
   await rm(dir, { recursive: true, force: true });
 }

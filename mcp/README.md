@@ -120,3 +120,15 @@ export WORKER_DATABASE_URL="postgres://quiximind_worker:quiximind_worker@127.0.0
 bun run worker          # continuous polling
 bun run worker -- --once # drain once and exit
 ```
+
+## Automatic context and host integration
+
+MCP `context` and authenticated `POST /context` accept the same JSON object.
+
+```json
+{"query":"Where did we decide to deploy?","namespace":"default","project_id":"atlas","session_id":"work","token_budget":1500,"limit":8,"seen_ids":[]}
+```
+
+See [trusted automatic context](../README.md#trusted-automatic-context) for root approval and single-writer operation. Bind MCP scope with `QUIXIMIND_TENANT_ID`, `QUIXIMIND_OWNER_ID` and `QUIXIMIND_PRINCIPAL_ID`. HTTP scope comes from the bearer token. Readers can retrieve context without a turn ID and list reminders. Writers can use `intent` or `POST /intent` with `action` set to `create`, `list`, `match`, `complete` or `cancel`. Match requires `query` and `turn_id`. Create requires `memory_id`, `message` and `keywords`.
+
+The [OpenClaw adapter](../extensions/openclaw/) uses `POST /provider` and `POST /flush` with an admin credential or an isolated privileged MCP process. Never expose the host-only MCP process (`QUIXIMIND_HOST=1`) directly to a model. The host is responsible for checking owner quotes and supplying a stable flush ID. Regular MCP clients cannot declare their writes to be direct user memories or verified documents.

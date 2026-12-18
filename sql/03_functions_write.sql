@@ -590,7 +590,8 @@ BEGIN
     END IF;
     PERFORM mind.require_write_access();
 
-    SELECT * INTO v_mem FROM mind.memories WHERE id = p_memory_id FOR UPDATE;
+    SELECT * INTO v_mem FROM mind.memories WHERE id = p_memory_id AND tenant_id=mind.current_tenant()
+      AND (mind.current_owner() IS NULL OR owner_id IS NULL OR owner_id=mind.current_owner()) FOR UPDATE;
     IF NOT FOUND THEN
         RETURN jsonb_build_object('memory_id', p_memory_id, 'applied', FALSE, 'reason', 'not_found');
     END IF;
@@ -798,7 +799,7 @@ BEGIN
         p_type      := 'episodic',
         p_trust     := 'agent_inferred',
         p_namespace := p_namespace,
-        p_metadata  := jsonb_build_object('compressed_count', array_length(p_memory_ids, 1), 'project_id',
+        p_metadata  := jsonb_build_object('compressed_count', array_length(p_memory_ids, 1), 'review_only',p_actor='quiximind-mcp', 'project_id',
             (SELECT DISTINCT metadata->>'project_id' FROM mind.memories WHERE id=ANY(p_memory_ids))),
         p_actor     := p_actor
     );

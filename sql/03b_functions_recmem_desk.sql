@@ -54,16 +54,20 @@ BEGIN
         deleted_at = NULL
     RETURNING id INTO v_source_id;
 
-    PERFORM 1 FROM mind.sources WHERE id = v_source_id FOR UPDATE;
+    PERFORM 1 FROM mind.sources WHERE id = v_source_id AND source_kind='conversation'
+      AND metadata->>'project_id' IS NOT DISTINCT FROM p_metadata->>'project_id' FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'session source belongs to another project or source kind'; END IF;
 
     -- Idempotency: skip if the immediately preceding turn has the exact same hash
-    SELECT id, content_hash INTO v_chunk_id, v_last_hash
+    SELECT id, content_hash, metadata INTO v_chunk_id, v_last_hash, v_meta
     FROM mind.source_chunks
     WHERE source_id = v_source_id
     ORDER BY chunk_index DESC
     LIMIT 1;
 
-    IF FOUND AND v_last_hash = v_content_hash THEN
+    IF FOUND AND v_last_hash = v_content_hash
+      AND v_meta->>'speaker' = coalesce(nullif(btrim(p_speaker),''),'user')
+      AND v_meta->>'participant_id' IS NOT DISTINCT FROM p_metadata->>'participant_id' THEN
         RETURN jsonb_build_object(
             'source_id', v_source_id,
             'chunk_id', v_chunk_id,
@@ -72,6 +76,8 @@ BEGIN
         );
     END IF;
 
+    -- Approval covered only the previous snapshot. A raw append requires review again.
+    UPDATE mind.sources SET trust='external_raw' WHERE id=v_source_id AND trust IN ('user_direct','verified_doc');
     SELECT COALESCE(MAX(chunk_index), -1) + 1 INTO v_next_idx
     FROM mind.source_chunks
     WHERE source_id = v_source_id;
@@ -173,7 +179,7 @@ BEGIN
     SET pinned = COALESCE(p_pinned, TRUE),
         expires_at = CASE WHEN COALESCE(p_pinned, TRUE) THEN NULL ELSE now() + interval '24 hours' END,
         last_accessed_at = now()
-    WHERE id = p_desk_item_id
+    WHERE id = p_desk_item_id AND tenant_id=mind.current_tenant() AND owner_id IS NOT DISTINCT FROM mind.current_owner()
     RETURNING id INTO v_id;
 
     RETURN jsonb_build_object('desk_item_id', p_desk_item_id, 'updated', v_id IS NOT NULL, 'pinned', COALESCE(p_pinned, TRUE));
@@ -187,7 +193,7 @@ DECLARE
 BEGIN
     UPDATE mind.desk_items
     SET last_accessed_at = now()
-    WHERE session_id = btrim(p_session_id)
+    WHERE tenant_id=mind.current_tenant() AND owner_id IS NOT DISTINCT FROM mind.current_owner() AND session_id = btrim(p_session_id)
       AND (pinned = TRUE OR expires_at IS NULL OR expires_at > now());
 
     SELECT COALESCE(jsonb_agg(jsonb_build_object(
@@ -213,8 +219,8 @@ BEGIN
     WHERE d.tenant_id=mind.current_tenant() AND d.owner_id IS NOT DISTINCT FROM mind.current_owner()
       AND d.session_id = btrim(p_session_id)
       AND (d.pinned = TRUE OR d.expires_at IS NULL OR d.expires_at > now())
-      AND (d.target_kind <> 'source_chunk' OR (s.deleted_at IS NULL AND mind.can_access_namespace(s.namespace) AND mind.can_access_uri(s.uri)))
-      AND (d.target_kind <> 'memory' OR (m.deleted_at IS NULL AND mind.can_access_namespace(m.namespace)));
+      AND (d.target_kind <> 'source_chunk' OR (s.deleted_at IS NULL AND (s.owner_id IS NULL OR s.owner_id=mind.current_owner()) AND mind.can_access_namespace(s.namespace) AND mind.can_access_uri(s.uri)))
+      AND (d.target_kind <> 'memory' OR (m.deleted_at IS NULL AND (m.owner_id IS NULL OR m.owner_id=mind.current_owner()) AND mind.can_access_namespace(m.namespace)));
 
     RETURN jsonb_build_object(
         'session_id', btrim(p_session_id),
@@ -230,7 +236,7 @@ DECLARE
     v_count INT;
 BEGIN
     DELETE FROM mind.desk_items
-    WHERE session_id = btrim(p_session_id)
+    WHERE tenant_id=mind.current_tenant() AND owner_id IS NOT DISTINCT FROM mind.current_owner() AND session_id = btrim(p_session_id)
       AND (COALESCE(p_include_pinned, FALSE) OR pinned = FALSE);
     GET DIAGNOSTICS v_count = ROW_COUNT;
     RETURN v_count;
@@ -243,7 +249,7 @@ DECLARE
     v_count INT;
 BEGIN
     DELETE FROM mind.desk_items
-    WHERE pinned = FALSE
+    WHERE tenant_id=mind.current_tenant() AND owner_id IS NOT DISTINCT FROM mind.current_owner() AND pinned = FALSE
       AND expires_at IS NOT NULL
       AND expires_at <= now();
     GET DIAGNOSTICS v_count = ROW_COUNT;
@@ -388,9 +394,9 @@ BEGIN
         p_source_refs := v_source_refs,
         p_namespace   := p_namespace,
         p_embedding   := p_embedding,
-        p_metadata    := jsonb_build_object('promoted_from_chunks', v_locked_ids,'project_id',
-            (SELECT s.metadata->>'project_id' FROM mind.sources s JOIN mind.source_chunks c ON c.source_id=s.id
-              WHERE c.id=ANY(v_locked_ids) LIMIT 1)),
+        p_metadata    := jsonb_build_object('promoted_from_chunks', v_locked_ids,'review_only',p_actor='quiximind-mcp','project_id',
+            (SELECT DISTINCT s.metadata->>'project_id' FROM mind.sources s JOIN mind.source_chunks c ON c.source_id=s.id
+              WHERE c.id=ANY(v_locked_ids))),
         p_actor       := p_actor
     );
     v_mem_id := (v_mem_res->>'memory_id')::uuid;

@@ -53,6 +53,9 @@ jobs:
       - name: Install & typecheck mcp/
         working-directory: mcp
         run: bun install && bun run typecheck && bun test
+      - name: Test optional OpenClaw adapter
+        working-directory: extensions/openclaw
+        run: bun install --frozen-lockfile && bun test
       - name: Verify zero-Docker embedded PGLite WASM
         working-directory: mcp
         run: QUIXIMIND_ENGINE=pglite QUIXIMIND_DATA_DIR=memory:// bun run ingest ./src --tenant ci_pglite --no-embed

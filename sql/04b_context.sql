@@ -38,10 +38,27 @@ BEGIN
         AND s.metadata->>'project_id' IS NOT DISTINCT FROM opts->>'project_id'
       ORDER BY priority,id LIMIT 8
     ) extra;
+    -- Only a host-supplied turn ID enables delivery. Preview requests and
+    -- ordinary search are side-effect free.
+    IF nullif(opts->>'turn_id','') IS NOT NULL AND cap>0 THEN
+        FOR h IN SELECT value FROM jsonb_array_elements(mind.intent('match',opts||
+          jsonb_build_object('query',query,'delivery_limit',n,'token_budget',cap),embedding)) LOOP
+            h := jsonb_build_object('reason','reminder','content',h->>'message','intent_id',h->'id',
+                'citations',jsonb_build_array(jsonb_build_object('memory_id',h->'memory_id')));
+            cost := (length(h::text)+2)/3;
+            IF cost+used<=cap THEN
+                items := items || h;
+                used := used+cost;
+                seen := seen || (h#>'{citations,0,memory_id}');
+            END IF;
+        END LOOP;
+    END IF;
     pool := pool || (mind.recall(query,embedding,params)->'results') || (mind.search_sources(query,embedding,params)->'results');
     FOR h IN SELECT value FROM jsonb_array_elements(mind.diversify(pool,32,coalesce((opts->>'mmr')::boolean,true))) LOOP
         EXIT WHEN jsonb_array_length(items)>=n;
-        CONTINUE WHEN seen ? coalesce(h->>'memory_id',h->>'chunk_id',h->>'source_id') OR (opts->'seen_uris') ? (h->>'uri');
+        CONTINUE WHEN EXISTS (SELECT FROM jsonb_array_elements(h->'citations') x
+          WHERE seen ? coalesce(x->>'memory_id',x->>'chunk_id',x->>'source_id')
+             OR seen ? (x->>'source_id') OR (opts->'seen_uris') ? (x->>'uri'));
         h := jsonb_strip_nulls(jsonb_build_object('reason',h->'evidence_kind','content',coalesce(h->>'content',h->>'snippet'),
            'citations',h->'citations','heading_path',h->'heading_path','neighbors',h->'context_chunks'));
         cost := (length((h-'neighbors')::text)+2)/3;

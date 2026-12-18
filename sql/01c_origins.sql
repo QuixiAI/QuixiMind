@@ -24,6 +24,11 @@ CREATE TABLE IF NOT EXISTS mind.origins (
 CREATE INDEX IF NOT EXISTS origins_reverse ON mind.origins(tenant_id,namespace,kind,ref);
 CREATE INDEX IF NOT EXISTS origins_forward ON mind.origins(child_id);
 
+-- A pre-registry import has only a path hash. Re-ingesting supplies the real path.
+INSERT INTO mind.roots(tenant_id,owner_id,namespace,root,path,project_id)
+SELECT DISTINCT tenant_id,owner_id,namespace,metadata->>'ingest_root',metadata->>'ingest_root',metadata->>'project_id'
+FROM mind.sources WHERE metadata->>'ingest_root' IS NOT NULL ON CONFLICT DO NOTHING;
+
 CREATE OR REPLACE FUNCTION mind.track_origins() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
     item jsonb;
@@ -63,7 +68,7 @@ FOR EACH ROW EXECUTE FUNCTION mind.track_origins();
 
 CREATE OR REPLACE FUNCTION mind.source_eligible(s mind.sources) RETURNS boolean LANGUAGE sql STABLE AS $$
     SELECT s.tenant_id=mind.current_tenant() AND s.deleted_at IS NULL
-      AND (mind.current_owner() IS NULL OR s.owner_id IS NULL OR s.owner_id=mind.current_owner())
+      AND (s.owner_id IS NULL OR s.owner_id=mind.current_owner())
       AND mind.can_access_namespace(s.namespace) AND mind.can_access_uri(s.uri)
       AND s.trust IN ('user_direct','verified_doc')
       AND (NOT s.metadata ? 'ingest_root' OR EXISTS (
@@ -80,24 +85,28 @@ DECLARE
 BEGIN
     IF mid=ANY(visited) OR cardinality(visited)>=32 THEN RETURN false; END IF;
     SELECT * INTO m FROM mind.memories WHERE id=mid AND tenant_id=mind.current_tenant()
-      AND (mind.current_owner() IS NULL OR owner_id IS NULL OR owner_id=mind.current_owner())
+      AND (owner_id IS NULL OR owner_id=mind.current_owner())
       AND deleted_at IS NULL AND mind.can_access_namespace(namespace)
       AND (status='active' OR (cardinality(visited)>0 AND status IN ('archived','superseded')))
       AND valid_from<=now() AND (cardinality(visited)>0 OR valid_until IS NULL OR valid_until>now());
     IF NOT FOUND OR m.trust IN ('external_raw','quarantined') THEN RETURN false; END IF;
+    IF m.trust='agent_inferred' AND m.metadata->>'review_only'='true' THEN RETURN false; END IF;
     anchored := m.trust IN ('user_direct','verified_doc');
     IF NOT anchored AND EXISTS (SELECT FROM jsonb_array_elements(m.source_refs) x
         WHERE coalesce(x->>'source_id',x->>'chunk_id',x->>'memory_id') IS NULL) THEN RETURN false; END IF;
+    IF NOT anchored AND NOT EXISTS (SELECT FROM jsonb_array_elements(m.source_refs) x
+        WHERE nullif(coalesce(x->>'source_id',x->>'chunk_id',x->>'memory_id'),'') IS NOT NULL) THEN RETURN false; END IF;
     FOR dep IN SELECT * FROM mind.origins WHERE child_id=mid AND tenant_id=m.tenant_id
         AND namespace=m.namespace AND owner_id IS NOT DISTINCT FROM m.owner_id LOOP
         IF dep.kind='memory_id' THEN
             IF NOT EXISTS (SELECT FROM mind.memories p WHERE p.id::text=dep.ref AND p.namespace=m.namespace
-                AND (p.owner_id IS NULL OR p.owner_id=m.owner_id) AND mind.eligible(p.id,visited||mid))
+                AND (p.owner_id IS NULL OR p.owner_id=m.owner_id) AND p.metadata->>'project_id' IS NOT DISTINCT FROM m.metadata->>'project_id' AND mind.eligible(p.id,visited||mid))
                 THEN RETURN false; END IF;
             anchored := true;
         ELSIF dep.kind='source_id' THEN
             IF NOT EXISTS (SELECT FROM mind.sources s WHERE s.id::text=dep.ref AND s.namespace=m.namespace
                 AND s.content_hash=dep.version AND (s.owner_id IS NULL OR s.owner_id=m.owner_id)
+                AND s.metadata->>'project_id' IS NOT DISTINCT FROM m.metadata->>'project_id'
                 AND mind.source_eligible(s)) THEN RETURN false; END IF;
             anchored := true;
         END IF;

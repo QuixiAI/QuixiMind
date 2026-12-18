@@ -54,7 +54,7 @@ qm search --image ./photo.jpg --modality image
 
 For an MCP client, use `qm` as the command and `["mcp"]` as its arguments. Use the absolute path printed by the installer if the client has a different PATH. Each active process manages its own loopback embedding server, and subsequent launches reuse the cached files.
 
-`qm mcp`, `qm http`, `qm search` and `qm ingest` use PGlite unless you set `DATABASE_URL`. The other native database commands, including `qm doctor` and `qm recall`, require PostgreSQL. Pass `--docker` to the Unix installer or `-Docker` to the Windows installer to start PostgreSQL too. Set the printed `DATABASE_URL` for all commands to use that database.
+`qm mcp`, `qm http`, `qm search`, `qm ingest`, `qm roots`, `qm context`, `qm intent` and `qm forget-origin` use PGlite unless you set `DATABASE_URL`. The other native database commands, including `qm doctor` and `qm recall`, require PostgreSQL. Pass `--docker` to the Unix installer or `-Docker` to the Windows installer to start PostgreSQL too. Set the printed `DATABASE_URL` for all commands to use that database.
 
 **Or run the prebuilt public GHCR container directly:**
 ```bash
@@ -184,6 +184,45 @@ SELECT mind.search_sources('What does computeScore call?');
 
 For an explicit path, supply a source name or URI and one to three steps. A plus sign follows an outgoing edge and a minus sign follows an incoming edge. The search excludes cycles, checks access and edge validity at every step, and keeps up to 32 neighbors per intermediate expansion, ordered by weight. Only matching endpoints are returned. The parser also recognizes nested questions about a founder, owner, manager, employer or advisor. For unlinked documents, keyless search can retrieve evidence from separate clauses joined by “and” or “versus”.
 
+### Trusted automatic context
+
+```sh
+qm ingest ./notes --project atlas
+qm roots list
+qm roots trust ./notes
+qm context "Who owns deployment?" --project atlas --session work --token-budget 1500
+qm roots untrust ./notes
+```
+
+Folder imports begin in manual search. Approval applies to the entire canonical directory, including future imports and images. Check its contents first. You can also use the hash from `qm roots list`, including for roots imported before this upgrade. Git origins are normalized to host and repository path, stripped of credentials and hashed. Without a remote, the canonical repository or directory path is hashed. Use `--project` or `QUIXIMIND_PROJECT_ID` for a stable override across unrelated directories. `qm search --project ID` filters manual search.
+
+`qm ingest ./notes --watch` reconciles on startup, debounces changes for 1.5 seconds and retries failed scans. Add `--sync` to retire missing files. PGlite allows one writer per directory. To watch while serving requests, set `QUIXIMIND_WATCH=/absolute/path/to/notes` on `qm mcp` or `qm http`. Deletion sync on services requires `QUIXIMIND_WATCH_SYNC=1`. Stop that writer before using a separate local CLI process on the same database.
+
+`mind.context(query, embedding, opts)` combines trusted preferences, working desk entries, project memories and cited source passages. The default budget is 1,500 estimated tokens and eight results. The response includes selection reasons, citations, neighbors, usage and a deep-recall recommendation. Use `seen_ids` and `seen_uris` to avoid repeats. Context deduplicates normalized passages and applies maximal marginal relevance with a default relevance weight of 0.7. Direct recall and source search accept `mmr` and `dedup` as opt-ins. Context reads do not reinforce candidates. Explicit recall reinforces only eligible, writable results after ranking.
+
+Direct user memories and reviewed documents can contribute to automatic context. Inferred memories require complete trusted dependencies. Missing, changed, revoked or cyclic evidence fails closed. Agent writes and raw transcripts remain review-only. SQL administrators are trusted to assign provenance. The [optional OpenClaw plugin](extensions/openclaw/) provides verified pre-compaction saves, reminders, private storage and bounded host-model recall.
+
+### Reminders and forgetting
+
+```sh
+qm intent create "Check the gate" --keyword airport --memory-id UUID --project atlas
+qm intent match "At the airport" --turn-id turn-1 --project atlas
+qm intent list --project atlas
+qm intent complete INTENT_UUID --project atlas
+qm intent cancel INTENT_UUID --project atlas
+```
+
+Use a trusted memory in the same project. Optional `--session`, `--channel` and `--expires-at` restrict delivery. Matching uses keywords or vector similarity of at least 0.65. A turn can receive three reminders. Each reminder defaults to three deliveries, a 24-hour cooldown and a 90-day expiry. Reusing a turn ID replays the delivery without spending another use. Passing `turn_id` to context enables reminder delivery within the budget. Omit it for read-only retrieval. Reminders never execute actions. `mind.maintain(namespace)` expires old reminders and promotes exact repeated, reviewed turns across sessions.
+
+Use `mind.forget` and `mind.restore` for reversible removal. Permanent removal requires an administrator and a fresh preview.
+
+```sh
+qm forget-origin --session SESSION_ID --dry-run
+qm forget-origin --session SESSION_ID --confirm FINGERPRINT
+```
+
+Use exactly one of `--session`, `--participant`, `--source` (URI or ID) and `--root` (path or hash). Keep tenant, owner and namespace identical for both commands. Review every affected ID. Erasure follows recorded dependencies, including summaries with multiple inputs, and clears related graph data, desk entries, evidence, jobs and reminders. The database keeps a content-free receipt and a hashed suppression marker. Files, host transcripts, backups and untracked copies remain outside its scope. Permanent forgetting is a logical database deletion.
+
 ### Hierarchical ingestion and citations
 
 ```bash
@@ -236,14 +275,20 @@ QuixiMind/
 │   ├── 00_extensions_and_schema.sql
 │   ├── 01_tables.sql
 │   ├── 01b_acl_oauth.sql
+│   ├── 01c_origins.sql
 │   ├── 02_indexes.sql
 │   ├── 03_functions_write.sql
 │   ├── 03b_functions_recmem_desk.sql
+│   ├── 03c_diversity.sql
 │   ├── 04_functions_read.sql
+│   ├── 04b_context.sql
+│   ├── 04c_capture.sql
+│   ├── 04d_forget.sql
 │   ├── 05_functions_queues.sql
 │   ├── 05b_functions_doctor.sql
 │   ├── 06_views.sql
 │   └── 07_rls.sql
+├── extensions/openclaw/    # Optional memory-slot provider
 ├── mcp/                   # First-party thin MCP server + PGLite + ingestor + embeddinggemma.c worker
 ├── cli/                   # First-party native Rust CLI (`qm`) with embedded SQL & TLS
 ├── tests/
