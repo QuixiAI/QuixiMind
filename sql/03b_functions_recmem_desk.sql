@@ -11,6 +11,9 @@
 -- ============================================================================
 
 -- ----------------------------------------------------------------------------
+CREATE INDEX IF NOT EXISTS host_message ON mind.source_chunks(source_id,(metadata->>'message_id'))
+    WHERE metadata ? 'message_id';
+
 -- 1. mind.record_turn — capture a conversation turn into Layer 1 (+ optional desk)
 -- ----------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION mind.record_turn(
@@ -47,7 +50,8 @@ BEGIN
     VALUES (
         v_ns, v_uri, 'conversation', 'Session ' || btrim(p_session_id),
         '', mind._sha256_hex(v_uri), 'external_raw',
-        jsonb_build_object('session_id', btrim(p_session_id), 'project_id',p_metadata->>'project_id')
+        jsonb_build_object('session_id', btrim(p_session_id), 'project_id',p_metadata->>'project_id',
+          'parent_session_id',p_metadata->>'parent_session_id','root_session_id',coalesce(p_metadata->>'root_session_id',btrim(p_session_id)))
     )
     ON CONFLICT (tenant_id, owner_id, namespace, uri) DO UPDATE SET
         updated_at = now(),
@@ -58,6 +62,16 @@ BEGIN
       AND metadata->>'project_id' IS NOT DISTINCT FROM p_metadata->>'project_id' FOR UPDATE;
     IF NOT FOUND THEN RAISE EXCEPTION 'session source belongs to another project or source kind'; END IF;
 
+    IF p_metadata->>'message_id' IS NOT NULL THEN
+        SELECT id,content_hash,metadata INTO v_chunk_id,v_last_hash,v_meta FROM mind.source_chunks
+          WHERE source_id=v_source_id AND metadata ? 'message_id' AND metadata->>'message_id'=p_metadata->>'message_id';
+        IF FOUND THEN
+            IF v_last_hash<>v_content_hash OR v_meta->>'speaker' IS DISTINCT FROM p_speaker
+              OR v_meta->>'participant_id' IS DISTINCT FROM p_metadata->>'participant_id'
+              THEN RAISE EXCEPTION 'message id conflict'; END IF;
+            RETURN jsonb_build_object('source_id',v_source_id,'chunk_id',v_chunk_id,'session_id',p_session_id,'deduplicated',true);
+        END IF;
+    END IF;
     -- Idempotency: skip if the immediately preceding turn has the exact same hash
     SELECT id, content_hash, metadata INTO v_chunk_id, v_last_hash, v_meta
     FROM mind.source_chunks
@@ -65,7 +79,7 @@ BEGIN
     ORDER BY chunk_index DESC
     LIMIT 1;
 
-    IF FOUND AND v_last_hash = v_content_hash
+    IF FOUND AND p_metadata->>'message_id' IS NULL AND v_last_hash = v_content_hash
       AND v_meta->>'speaker' = coalesce(nullif(btrim(p_speaker),''),'user')
       AND v_meta->>'participant_id' IS NOT DISTINCT FROM p_metadata->>'participant_id' THEN
         RETURN jsonb_build_object(
@@ -85,7 +99,7 @@ BEGIN
     v_meta := COALESCE(p_metadata, '{}'::jsonb) || jsonb_build_object(
         'session_id', btrim(p_session_id),
         'speaker', COALESCE(NULLIF(btrim(p_speaker), ''), 'user'),
-        'turn_at', now()
+        'turn_at', coalesce((p_metadata->>'turn_at')::timestamptz, now())
     );
 
     INSERT INTO mind.source_chunks (

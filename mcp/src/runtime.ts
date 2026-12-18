@@ -10,6 +10,7 @@ switch (command) {
   case "roots": await (await import("./operations.js")).cli(command); break;
   case "profile":
   case "memory":
+  case "sessions":
   case "intent": await (await import("./operations.js")).cli(command); break;
   case "forget-origin": await (await import("./operations.js")).cli(command); break;
   case "search": await import("./search.js"); break;

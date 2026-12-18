@@ -29,6 +29,10 @@ export const provider = z.object({
     .regex(/^[0-9a-f]{64}$/)
     .optional(),
   uri: z.string().optional(),
+  message_id:z.string().min(1).max(256).optional(),
+  parent_session_id:z.string().optional(),
+  root_session_id:z.string().optional(),
+  turn_at:z.string().datetime({offset:true}).optional(),
   speaker: z.string().optional(),
   participant_id: z.string().optional(),
   kind: z.enum(["project", "trigger"]).optional(),
@@ -52,8 +56,12 @@ export async function providerRequest(tx: QueryRunner, cfg: EmbedConfig, args: z
       project_id: project,
       session_id: args.session_id,
       participant_id: args.participant_id,
+      message_id:args.message_id,turn_at:args.turn_at,
+      parent_session_id:args.parent_session_id,root_session_id:args.root_session_id,
     });
     if (action === "record") {
+      if ((await tx.query("SELECT mind.screen($1) reason",[text]))[0].reason || /<\/?(?:quiximind|memory-context)\b/i.test(text))
+        return {skipped:true};
       if (!args.session_id || !args.speaker || !["user", "assistant"].includes(args.speaker))
         throw new Error("Invalid transcript");
       return (

@@ -27,8 +27,13 @@ const fact = z.object({
     .max(12)
     .default([]),
 });
-const sqlActions = {profile:"profile_action",memory:"memory_action"} as const;
+const sqlActions = {sessions:"session_search",profile:"profile_action",memory:"memory_action"} as const;
 export const operations = {
+  sessions:z.object({...scope,action:z.enum(["browse","discover","search","read","scroll"]).default("browse"),
+    speaker:z.enum(["user","assistant"]).optional(),participant_id:z.string().optional(),root_session_id:z.string().optional(),
+    exclude_session_ids:z.array(z.string()).optional(),after:z.string().datetime({offset:true}).optional(),before:z.string().datetime({offset:true}).optional(),
+    query:z.string().max(8000).optional(),limit:z.number().int().min(1).max(100).optional(),
+    anchor:z.number().int().nonnegative().optional(),offset:z.number().int().nonnegative().optional()}),
   memory:z.object({...scope,action:z.enum(["propose","pending","review","approve","reject"]),id:z.string().uuid().optional(),
     changes:z.array(z.object({op:z.enum(["add","replace","remove"]),id:z.string().uuid().optional(),content:z.string().max(2000).optional(),
       type:z.enum(["semantic","procedural","preference","goal"]).optional(),
@@ -81,9 +86,15 @@ export async function operate(
   input: unknown,
 ) {
   if(Object.hasOwn(sqlActions,action)){
+    const data=operations[action].parse(input);
+    if(action==="sessions" && "action" in data){
+      if(["read","scroll"].includes(data.action) && !("session_id" in data && data.session_id)) throw Error("Session required");
+      if(data.action==="scroll" && data.anchor===undefined) throw Error("Anchor required");
+      if("query" in data && data.query) Object.assign(data,{embedding:await tryEmbedOne(data.query,"search_query",cfg)});
+    }
     const fn=sqlActions[action as keyof typeof sqlActions];
     return db.withContext(tenant,principal,async tx=>{
-      const [row]=await tx.query(`SELECT mind.${fn}($1::text::jsonb) result`,[JSON.stringify(operations[action].parse(input))]);
+      const [row]=await tx.query(`SELECT mind.${fn}($1::text::jsonb) result`,[JSON.stringify(data)]);
       return row.result;
     },owner);
   }
@@ -142,6 +153,8 @@ export async function cli(action: keyof typeof operations | "roots" | "forget-or
     args: process.argv.slice(2),
     allowPositionals: true,
     options: {
+      speaker:{type:"string"},anchor:{type:"string"},offset:{type:"string"},before:{type:"string"},after:{type:"string"},
+      exclude:{type:"string",multiple:true},lineage:{type:"string"},
       participant: { type: "string" },
       source: { type: "string" },
       root: { type: "string" },
@@ -167,6 +180,8 @@ export async function cli(action: keyof typeof operations | "roots" | "forget-or
   const verb = action === "intent" || Object.hasOwn(sqlActions,action) ? positionals.shift() : undefined;
   const args = {
     action: verb,
+    speaker:v.speaker,participant_id:v.participant,root_session_id:v.lineage,exclude_session_ids:v.exclude,
+    anchor:v.anchor && Number(v.anchor),offset:v.offset && Number(v.offset),before:v.before,after:v.after,
     id: ["pin","unpin","approve","reject","review"].includes(verb ?? "") || verb === "cancel" || verb === "complete" ? positionals[0] : undefined,
     message: verb === "create" ? positionals.join(" ") : undefined,
     channel: v.channel,
@@ -187,6 +202,30 @@ export async function cli(action: keyof typeof operations | "roots" | "forget-or
   const cfg = loadEmbedConfig();
   const db = await openMindDb(cfg.model);
   try {
+    if(action==="sessions" && verb==="import"){
+      if(!positionals[0] || !!v["dry-run"]===!!v.confirm) throw Error("Pass JSONL file and --dry-run or --confirm DIGEST");
+      const file=Bun.file(positionals[0]);
+      if(file.size>16_000_000) throw Error("Split imports into files under 16 MB");
+      const rows=(await file.text()).trim().split(/\r?\n/).map(line=>z.object({
+        session_id:z.string().min(1),message_id:z.string().min(1),speaker:z.enum(["user","assistant"]),text:z.string().min(1),
+        turn_at:z.string().datetime({offset:true}).optional(),participant_id:z.string().optional()
+      }).parse(JSON.parse(line)));
+      const tenant=v.tenant??process.env.QUIXIMIND_TENANT_ID??"default",owner=v.owner??process.env.QUIXIMIND_OWNER_ID??null;
+      const fingerprint=digest(JSON.stringify([tenant,owner,args.namespace,args.project_id,rows]));
+      if(v.confirm && v.confirm!==fingerprint) throw Error("Stale import preview");
+      const result=await db.withContext(tenant,process.env.QUIXIMIND_PRINCIPAL_ID||null,async tx=>{
+        await tx.query("SELECT mind.require_admin()");
+        await tx.query("SAVEPOINT import_preview");
+        let inserted=0,skipped=0;
+        for(const row of rows){
+          const r:any=await providerRequest(tx,cfg,provider.parse({...row,action:"record",namespace:args.namespace??"default",project_id:args.project_id}));
+          if(r.skipped || r.deduplicated) skipped++; else inserted++;
+        }
+        if(!v.confirm) await tx.query("ROLLBACK TO import_preview");
+        return {inserted,skipped,fingerprint,dry_run:!v.confirm};
+      },owner);
+      console.log(JSON.stringify(result));return;
+    }
     if (action === "forget-origin") {
       const keys = (["session", "participant", "root", "source"] as const).filter((k) => v[k]);
       if (keys.length !== 1 || !!v["dry-run"] === !!v.confirm)

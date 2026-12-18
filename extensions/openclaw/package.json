@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "type": "module",
   "description": "QuixiMind memory provider for OpenClaw",
-  "files": ["index.ts", "bridge.ts", "deep.ts", "import.ts", "openclaw.plugin.json", "README.md"],
+  "files": ["index.ts", "bridge.ts", "deep.ts", "learning.ts", "import.ts", "openclaw.plugin.json", "README.md"],
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
     "typebox": "1.4.5",

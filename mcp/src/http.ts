@@ -64,7 +64,7 @@ Bun.serve({
       return jsonResponse({ error: "unauthorized", reason: auth.reason }, 401);
     }
 
-    const isWrite = req.method === "POST" && !["/search-sources", "/context", "/intent", "/profile"].includes(url.pathname);
+    const isWrite = req.method === "POST" && !["/search-sources", "/context", "/intent", "/profile", "/sessions"].includes(url.pathname);
     if (isWrite && auth.role === "reader") {
       return jsonResponse({ error: "forbidden", reason: "reader_role_cannot_write" }, 403);
     }

@@ -64,3 +64,12 @@ test("proposal review is atomic, replayable and scoped",()=>withTestDb(async tx=
  const {ids}=await run(tx,`mind.flush('{"session_id":"private","flush_id":"x","facts":[{"kind":"fact","content":"uncertain"}]}')`);
  expect((await call("reject",{id:ids[0]})).status).toBe("rejected");
 }));
+test("archive lookup, replay, distinct repeats and lineage",()=>withTestDb(async tx=>{
+ for(const message_id of ["a","b","a"]) await run(tx,"mind.record_turn('next','gate code','user',p_metadata:=$1::text::jsonb)",JSON.stringify({message_id,root_session_id:"start"}));
+ const search=(opts:object)=>run(tx,"mind.session_search($1::text::jsonb)",JSON.stringify(opts));
+ expect((await search({action:"search",query:"gate",root_session_id:"start"})).count).toBe(2);
+ expect((await search({action:"discover",query:"gate"})).count).toBe(1);
+ expect((await search({exclude_session_ids:["next"]})).count).toBe(0);
+ expect((await search({action:"scroll",session_id:"next",anchor:1,limit:1})).items[0].chunk_index).toBe(1);
+ expect((await search({project_id:"different"})).count).toBe(0);
+}));

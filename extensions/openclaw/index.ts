@@ -1,3 +1,4 @@
+import {turns} from "./learning.js";
 import type { OpenClawPluginApi, OpenClawPluginToolContext } from "openclaw/plugin-sdk/plugin-entry";
 import { isIncognitoSessionKey } from "openclaw/plugin-sdk/routing";
 import { Type } from "typebox";
@@ -359,26 +360,20 @@ export function register(api: OpenClawPluginApi, bridge = createBridge((api.plug
     { requiresToolAuthority: true },
   );
 
+  const recorded=new Map<string,Set<string>>();
   api.on("agent_end", async (event, ctx) => {
     if (!cfg.captureTranscript || !event.success || !allowed(ctx) || !ctx.sessionId || ctx.readOnly) return;
-    for (const msg of event.messages.slice(-2) as { role: string; content: unknown }[]) {
-      if (!["user", "assistant"].includes(msg.role)) continue;
-      const text = Array.isArray(msg.content)
-        ? msg.content
-            .filter((c) => c?.type === "text")
-            .map((c) => c.text)
-            .join("\n")
-        : msg.content;
-      if (typeof text !== "string" || !text.trim()) continue;
+    const params={session_id:ctx.sessionId,participant_id:ctx.memoryAudience?.requesterProfileId,project_id:project(ctx.activeProjectKeys)};
+    const scopeKey=JSON.stringify([ctx.agentId,params]);
+    if(recorded.size>=128 && !recorded.has(scopeKey))recorded.delete(recorded.keys().next().value!);
+    const ids=recorded.get(scopeKey)??new Set<string>();
+    recorded.set(scopeKey,ids);
+    const call=bridge.forAgent(ctx.agentId!);
+    for(const msg of turns(event.messages)){
+      if(ids.has(msg.message_id))continue;
       assertCurrent(ctx);
-      await bridge.forAgent(ctx.agentId!)("provider", {
-        action: "record",
-        text,
-        speaker: msg.role,
-        session_id: ctx.sessionId,
-        participant_id: ctx.memoryAudience?.requesterProfileId,
-        project_id: project(ctx.activeProjectKeys),
-      });
+      await call("provider",{action:"record",...params,...msg});
+      ids.add(msg.message_id);
     }
   });
   api.on("gateway_stop", () => bridge.close());
