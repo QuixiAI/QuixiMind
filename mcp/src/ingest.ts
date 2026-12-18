@@ -287,6 +287,7 @@ async function collectFiles(targetPath: string): Promise<string[]> {
 function parseArgs(argv: string[]) {
   let target = "";
   let tenant = process.env.QUIXIMIND_TENANT_ID ?? "default";
+  let owner: string | null = process.env.QUIXIMIND_OWNER_ID?.trim() || null;
   let namespace = "default";
   let embed = false;
   let force = false;
@@ -294,6 +295,8 @@ function parseArgs(argv: string[]) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--tenant" && argv[i + 1]) tenant = argv[++i];
+    else if (a === "--owner" && argv[i + 1]) owner = argv[++i].trim() || null;
+    else if (a === "--shared") owner = null;
     else if (a === "--namespace" && argv[i + 1]) namespace = argv[++i];
     else if (a === "--embed") embed = true;
     else if (a === "--force") force = true;
@@ -302,15 +305,15 @@ function parseArgs(argv: string[]) {
 
   if (!target) {
     console.error(
-      "Usage: bun run ingest <file-or-dir> [--tenant <id>] [--namespace <ns>] [--embed] [--force]"
+      "Usage: bun run ingest <file-or-dir> [--tenant <id>] [--owner <id>|--shared] [--namespace <ns>] [--embed] [--force]"
     );
     process.exit(1);
   }
-  return { target: resolve(target), tenant, namespace, embed, force };
+  return { target: resolve(target), tenant, owner, namespace, embed, force };
 }
 
 async function main() {
-  const { target, tenant, namespace, embed, force } = parseArgs(process.argv.slice(2));
+  const { target, tenant, owner, namespace, embed, force } = parseArgs(process.argv.slice(2));
   const db = await openMindDb();
   const embedCfg = loadEmbedConfig();
 
@@ -365,7 +368,7 @@ async function main() {
           ]
         );
         return row.result;
-      });
+      }, owner);
 
       if (res.unchanged) unchanged++;
       else {
@@ -431,7 +434,7 @@ async function main() {
         );
       }
       return row.result;
-    });
+    }, owner);
 
     if (res.unchanged) {
       unchanged++;
@@ -448,6 +451,8 @@ async function main() {
       {
         engine: db.kind,
         tenant,
+        owner_id: owner,
+        shared: owner === null,
         namespace,
         files_scanned: files.length,
         ingested,

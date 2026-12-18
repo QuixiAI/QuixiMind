@@ -52,10 +52,12 @@ server.tool(
     title: z.string().default(""),
     trust: trustTierEnum.default("verified_doc"),
     aliases: z.array(z.string()).default([]),
+    owner_id: z.string().nullable().optional(),
     namespace: z.string().default("default"),
     tenant_id: z.string().default(DEFAULT_TENANT),
   },
-  async ({ uri, content, title, trust, aliases, namespace, tenant_id }) => {
+  async ({ uri, content, title, trust, aliases, owner_id, namespace, tenant_id }) => {
+    const effectiveOwner = owner_id === undefined ? DEFAULT_OWNER : owner_id;
     const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
       const [row] = await tx.query<{ result: unknown }>(
         `SELECT mind.ingest_source(
@@ -65,7 +67,7 @@ server.tool(
         [uri, content, title, trust, namespace, aliases]
       );
       return row.result;
-    });
+    }, effectiveOwner);
     return jsonText(result);
   }
 );
