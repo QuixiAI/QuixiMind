@@ -82,6 +82,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install Tauri build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev
+      - name: Test desktop chat
+        working-directory: ui
+        run: cargo test --locked
       - name: Check Rust CLI (with embedded SQL)
         working-directory: cli
         run: cargo check --all-targets

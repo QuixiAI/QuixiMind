@@ -1,6 +1,7 @@
 // Single entry point for the compiled runtime shipped with qm.
 const [command] = process.argv.splice(2, 1);
 switch (command) {
+  case "desktop": await (await import("./desktop.js")).serveDesktop(); break;
   case "setup": await import("./setup.js"); break;
   case "mcp": await import("./index.js"); break;
   case "http": await import("./http.js"); break;

@@ -130,6 +130,9 @@ install_cli() {
   fi
   touch "$release/.qm-release"
   echo "Installed $INSTALL_DIR/qm"
+  if [ -x "$release/quiximind/qm-ui" ]; then
+    echo "Open desktop chat with $INSTALL_DIR/qm ui"
+  fi
   echo "Start MCP with $INSTALL_DIR/qm mcp"
   case ":$PATH:" in
     *":$INSTALL_DIR:"*) ;;

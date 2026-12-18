@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>QuixiMind</title>
+    <link rel="stylesheet" href="style.css" />
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <aside id="rail">
+      <div class="brand"><span class="logo">Q</span>QuixiMind</div>
+      <button class="primary new" id="new" data-i="plus">New chat<kbd>⌘ N</kbd></button>
+      <nav>
+        <button id="search" data-i="search">Search chats<kbd>⌘ K</kbd></button>
+        <button id="library" data-i="books">Library<small id="docCount">0</small></button>
+        <button id="pins" data-i="brain">Core memory<small id="pinCount">0</small></button>
+      </nav>
+      <div class="label">Recent chats</div>
+      <div id="history"></div>
+      <footer>
+        <button id="settings" data-i="settings">Providers &amp; models</button>
+        <button id="status"><span class="dot waiting"></span><span id="engine">Opening memory…</span></button>
+      </footer>
+    </aside>
+    <main>
+      <header>
+        <button id="collapse" class="icon" data-i="rail" title="Toggle sidebar"></button
+        ><span class="divider"></span>
+        <span id="title">New chat</span>
+        <button class="inspect" data-i="activity" id="inspect">Memory</button>
+      </header>
+      <div id="flow" class="empty">
+        <section id="start">
+          <svg viewBox="0 0 260 124" width="260" height="124" aria-hidden="true">
+            <defs>
+              <linearGradient id="swirl" x2=".9" y2=".7">
+                <stop stop-color="#48c9d2" />
+                <stop offset=".42" stop-color="#7466f2" />
+                <stop offset=".84" stop-color="#9251e0" />
+                <stop offset="1" stop-color="#ed94cf" />
+              </linearGradient>
+              <radialGradient id="glow">
+                <stop stop-color="#e3d9ff" />
+                <stop offset="1" stop-color="#f5efff" stop-opacity="0" />
+              </radialGradient>
+            </defs>
+            <ellipse cx="130" cy="62" rx="130" ry="62" fill="url(#glow)" />
+            <g id="orb" fill="none" stroke="url(#swirl)" stroke-width="1.35" transform="translate(130 61)"></g>
+            <path
+              fill="#8156ea"
+              d="M190 12q1 10 10 11-9 1-10 11-1-10-10-11 9-1 10-11M67 75q1 6 6 7-5 1-6 7-1-6-6-7 5-1 6-7"
+            />
+            <circle cx="78" cy="29" r="2.6" fill="#54c4c6" />
+            <circle cx="186" cy="92" r="2" fill="#ed9bd1" />
+          </svg>
+          <h1>What should I remember?</h1>
+          <p>Ask about your files, save a detail, or pick up an earlier conversation.</p>
+        </section>
+        <section id="transcript" aria-live="polite"></section>
+        <section id="compose">
+          <form>
+            <textarea
+              rows="2"
+              id="prompt"
+              maxlength="16000"
+              placeholder="Ask QuixiMind anything…"
+              aria-label="Message"
+            ></textarea>
+            <div class="tools">
+              <button type="button" id="ingest" data-i="upload">Ingest</button>
+              <button type="button" id="model" data-i="layers">
+                <span id="modelName">Memory search</span><span data-i="down"></span>
+              </button>
+              <button
+                id="send"
+                type="submit"
+                class="icon primary"
+                data-i="up"
+                title="Send message"
+                disabled
+              ></button>
+            </div>
+          </form>
+          <div id="suggest">
+            <button id="remember"><span class="tile" data-i="pin"></span>Save a preference</button>
+            <button id="sample"><span class="tile mint" data-i="file"></span>Try a sample doc</button>
+            <button id="recall"><span class="tile gold" data-i="history"></span>Recall a chat</button>
+          </div>
+        </section>
+      </div>
+      <div class="caption" data-i="lock" id="privacy">Chats are saved in local memory</div>
+    </main>
+    <section id="drawer" hidden>
+      <header>
+        <strong id="panelTitle"></strong><button class="icon" data-i="x" id="dismiss" title="Close"></button>
+      </header>
+      <div id="details"></div>
+    </section>
+    <dialog id="modal">
+      <header>
+        <strong id="heading"></strong><button class="icon" id="close" data-i="x" title="Close"></button>
+      </header>
+      <div id="body"></div>
+    </dialog>
+    <div id="notice" role="status" hidden></div>
+  </body>
+</html>

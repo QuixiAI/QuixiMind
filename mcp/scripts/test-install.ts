@@ -1,8 +1,8 @@
 // Exercise the installed command from outside the checkout, using only cached weights.
 import { strict as assert } from "node:assert";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const dir = await mkdtemp(join(tmpdir(), "qm install "));
 const qm = process.argv[2];
@@ -20,6 +20,8 @@ async function run(...args: string[]) {
   return JSON.parse(out);
 }
 try {
+  const sibling = join(dirname(await realpath(qm)), "quiximind");
+  assert.ok(await Bun.file(join(sibling, process.platform === "win32" ? "qm-ui.exe" : "qm-ui")).exists());
   await mkdir(join(dir, "inputs"));
   const ppm = Buffer.concat([Buffer.from("P6\n32 32\n255\n"), Buffer.alloc(32 * 32 * 3, 128)]);
   await Bun.write(join(dir, "inputs/sample.ppm"), ppm);

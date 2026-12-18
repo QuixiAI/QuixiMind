@@ -412,7 +412,7 @@ export async function indexText(run: Run, page: Page, namespace: string, cfg: Em
       console.error("Inline embedding failed. Queuing passages.", String(err));
     }
   }
-  const metadata = { tags, parser_version: parserVersion, ingest_root: file?.root ?? null,
+  const metadata = { tags, parser_version: parserVersion, ingest_root: file?.root,
     ingest_prefix: file?.prefix ?? null, project_id: file?.project };
   return run(async tx => {
     const [row] = await tx.query<{ result: ImportResult }>(

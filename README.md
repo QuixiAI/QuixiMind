@@ -52,9 +52,23 @@ qm search "What did we decide?"
 qm search --image ./photo.jpg --modality image
 ```
 
+### Desktop demo
+
+Run `qm ui` after installation. The Rust/Tauri desktop app opens a local chat, starts the embedding sidecar and remembers both sides of each conversation. Try these three steps.
+
+1. Click **Try a sample doc**, then send the suggested question about Project Orchard. Open a citation to jump to the matching passage.
+2. Send **Remember that I prefer concise answers.** Open **Core memory** to see the saved preference.
+3. Start a **New chat**, ask what you remember about Orchard, then open **Memory** to inspect the retrieved evidence.
+
+Use **Ingest** to import multiple Markdown, text, code, CSV, JSON, PDF, DOCX or image files. PDF files need a text layer. Original files stay in place. The limit is 12 MiB per file, 8 MB of extracted text and 11 MiB per image. Clear **Use these files in chat** to keep them in the library without automatic recall. Enable chat only for trusted files. Re-importing the same path updates the document. **Forget** permanently removes a chat or document and its linked records, and blocks that origin from future imports.
+
+**Providers & models** detects the Apple on-device model on supported Macs, plus Ollama, LM Studio, llama.cpp, vLLM and QuixiGate. The default selects an available on-device or direct local model. Without one, **Memory search** quotes matching passages and works without a generative model or key. Select QuixiGate, OpenAI, OpenRouter or a custom OpenAI-compatible endpoint to use another provider. Click **Load models** or enter a model ID. Keys entered in the app last for this session. The respective providers also accept `QUIXIGATE_API_KEY`, `OPENAI_API_KEY` and `OPENROUTER_API_KEY`.
+
+Chat history uses `mind.record_turn` in the default namespace and honors the CLI's tenant, owner and database settings. A selected chat provider receives your message, recent conversation and matching evidence. Previous user messages are searchable across chats. Assistant turns are preserved in history and never automatically promoted to trusted facts. Unpinning a preference keeps the original chat. Stop other writers on the same PGlite directory before opening the UI. Linux needs WebKitGTK 4.1 and GTK 3. For a source build on Ubuntu, install `libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev` first.
+
 For an MCP client, use `qm` as the command and `["mcp"]` as its arguments. Use the absolute path printed by the installer if the client has a different PATH. Each active process manages its own loopback embedding server, and subsequent launches reuse the cached files.
 
-`qm mcp`, `qm http`, `qm search`, `qm ingest`, `qm roots`, `qm context`, `qm intent` and `qm forget-origin` use PGlite unless you set `DATABASE_URL`. The other native database commands, including `qm doctor` and `qm recall`, require PostgreSQL. Pass `--docker` to the Unix installer or `-Docker` to the Windows installer to start PostgreSQL too. Set the printed `DATABASE_URL` for all commands to use that database.
+`qm ui`, `qm mcp`, `qm http`, `qm search`, `qm ingest`, `qm roots`, `qm context`, `qm intent` and `qm forget-origin` use PGlite unless you set `DATABASE_URL`. The other native database commands, including `qm doctor` and `qm recall`, require PostgreSQL. Pass `--docker` to the Unix installer or `-Docker` to the Windows installer to start PostgreSQL too. Set the printed `DATABASE_URL` for all commands to use that database.
 
 **Or run the prebuilt public GHCR container directly:**
 ```bash
@@ -320,6 +334,7 @@ QuixiMind/
 │   ├── 05b_functions_doctor.sql
 │   ├── 06_views.sql
 │   └── 07_rls.sql
+├── ui/                     # Rust/Tauri chat and document demo
 ├── extensions/hermes/      # Optional Hermes memory provider
 ├── extensions/openclaw/    # Optional memory-slot provider
 ├── mcp/                   # First-party thin MCP server + PGLite + ingestor + embeddinggemma.c worker

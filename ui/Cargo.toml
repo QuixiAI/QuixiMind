@@ -1,0 +1,22 @@
+[package]
+name = "qm-ui"
+version = "0.3.0"
+edition = "2021"
+description = "QuixiMind desktop chat"
+license = "MIT"
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+tauri = { version = "2", features = ["custom-protocol"] }
+serde = { version="1", features=["derive"] }
+serde_json = "1"
+reqwest = { version="0.12",default-features=false,features=["rustls-tls","json"] }
+rfd = "0.16"
+tokio = {version="1", features=["sync","time","process","io-util","macros"]}
+zip = {version="4",default-features=false,features=["deflate"]}
+quick-xml = "0.41"
+lopdf = {version="0.47",default-features=false}
+sha2 = "0.10"
+base64 = "0.22"

@@ -56,6 +56,8 @@ try {
     $env:Path = "$InstallDir;$env:Path"
     Write-Host "Installed qm.exe to $InstallDir (SHA-256 verified). Start MCP with qm mcp."
 
+    if (Test-Path (Join-Path $InstallDir "quiximind\qm-ui.exe")) { Write-Host "Open desktop chat with qm ui." }
+
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     if ($UserPath -notlike "*$InstallDir*") {
         [Environment]::SetEnvironmentVariable("Path", "$UserPath;$InstallDir", "User")

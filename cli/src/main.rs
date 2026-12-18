@@ -102,6 +102,8 @@ struct Cli {
 enum Commands {
     /// Download and test local embeddings and the embedded database
     Setup,
+    /// Open the desktop chat and document memory demo
+    Ui,
     /// Start the MCP server on standard input/output
     Mcp,
     /// Start the authenticated HTTP server
@@ -402,6 +404,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The bundled runtime owns the sidecar. These commands use PGlite unless
     // the caller explicitly chose PostgreSQL.
     let runtime = match &cli.command {
+        Commands::Ui => Some(("ui", vec![])),
         Commands::Setup => Some(("setup", vec![])),
         Commands::Mcp => Some(("mcp", vec![])),
         Commands::Http => Some(("http", vec![])),
@@ -421,13 +424,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     if let Some((name, args)) = runtime {
         let dir = std::env::current_exe()?.canonicalize()?.parent().unwrap().join("quiximind");
-        let exe = dir.join(format!("qm-runtime{}", std::env::consts::EXE_SUFFIX));
+        let program = if name == "ui" { "qm-ui" } else { "qm-runtime" };
+        let exe = dir.join(format!("{program}{}", std::env::consts::EXE_SUFFIX));
         if !exe.is_file() {
             return Err("Missing QuixiMind runtime. Install the full package with install.sh or install.ps1.".into());
         }
         let mut cmd = std::process::Command::new(exe);
-        cmd.arg(name)
-            .args(args)
+        if name != "ui" {
+            cmd.arg(name);
+        }
+        cmd.args(args)
             .env("QUIXIMIND_TENANT_ID", &cli.tenant);
         if let Some(url) = &cli.database_url {
             cmd.env("DATABASE_URL", url);
@@ -768,6 +774,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             row.get(0)
         }
         Commands::InitDb { .. }
+        | Commands::Ui
         | Commands::Setup
         | Commands::Mcp
         | Commands::Http
