@@ -20,6 +20,7 @@ export const provider = z.object({
     "store",
     "import",
     "record",
+    "mirror",
     "candidates",
   ]),
   query: z.string().max(8000).optional(),
@@ -29,6 +30,9 @@ export const provider = z.object({
     .regex(/^[0-9a-f]{64}$/)
     .optional(),
   uri: z.string().optional(),
+  operation:z.enum(["add","replace","remove"]).optional(),
+  target:z.enum(["memory","user"]).optional(),
+  previous:z.string().max(100000).optional(),
   message_id:z.string().min(1).max(256).optional(),
   parent_session_id:z.string().optional(),
   root_session_id:z.string().optional(),
@@ -56,7 +60,10 @@ export async function providerRequest(tx: QueryRunner, cfg: EmbedConfig, args: z
       project_id: project,
       session_id: args.session_id,
       participant_id: args.participant_id,
-      message_id:args.message_id,turn_at:args.turn_at,
+      operation:z.enum(["add","replace","remove"]).optional(),
+  target:z.enum(["memory","user"]).optional(),
+  previous:z.string().max(100000).optional(),
+  message_id:args.message_id,turn_at:args.turn_at,
       parent_session_id:args.parent_session_id,root_session_id:args.root_session_id,
     });
     if (action === "record") {
@@ -110,6 +117,23 @@ export async function providerRequest(tx: QueryRunner, cfg: EmbedConfig, args: z
   const params = [ns, project ?? null, query ?? "", limit];
   const visible = `m.tenant_id=mind.current_tenant() AND m.namespace=$1 AND m.owner_id IS NOT DISTINCT FROM mind.current_owner()
     AND m.metadata->>'project_id' IS NOT DISTINCT FROM $2::text AND m.deleted_at IS NULL`;
+  if(action==="mirror"){
+    await tx.query("SELECT mind.require_admin(),mind.require_write_access($1)",[ns]);
+    if(!args.target||!args.operation||!args.session_id|| (args.operation!=="add"&&!args.previous))throw Error("Invalid mirror operation");
+    // A Hermes notification is authoritative about the native entry, not its truth.
+    // Match complete entries only. Never edit a human-curated QuixiMind memory.
+    if(args.previous && args.operation!=="add")await tx.query(
+      `SELECT mind.forget(id,'native edit') FROM mind.memories m WHERE ${visible}
+        AND metadata->>'hermes_target'=$3 AND content=$4 AND metadata->>'review_only'='true'`,
+      [ns,project??null,args.target,args.previous.trim()]);
+    if(!text||args.operation==="remove")return {removed:true};
+    const meta={hermes_target:args.target,review_only:true,project_id:project,session_id:args.session_id,participant_id:args.participant_id};
+    await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))",[text]);
+    await tx.query(`SELECT mind.remember($4,p_namespace:=$1,p_metadata:=$5::text::jsonb,p_trust:='agent_inferred',p_actor:='hermes')
+      WHERE NOT EXISTS(SELECT FROM mind.memories m WHERE ${visible} AND metadata->>'hermes_target'=$3 AND content=$4)`,
+      [ns,project??null,args.target,text,JSON.stringify(meta)]);
+    return {mirrored:true};
+  }
   if (action === "candidates" && args.kind === "trigger") {
     return tx.query(
       `SELECT m.id, i.message AS text, array_to_string(i.keywords,', ') AS triggers, true eligible
