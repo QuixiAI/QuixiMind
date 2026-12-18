@@ -258,6 +258,7 @@ BEGIN
         WHERE m.tenant_id = mind.current_tenant() AND m.namespace = v_namespace
           AND (mind.current_owner() IS NULL OR m.owner_id IS NULL OR m.owner_id = mind.current_owner())
           AND m.deleted_at IS NULL
+          AND (NOT v_context OR mind.eligible(m.id))
           AND m.valid_from <= now()
           AND (v_include_superseded OR (m.status = 'active' AND (m.valid_until IS NULL OR m.valid_until > now())))
           AND (v_types IS NULL OR m.type::text = ANY(v_types))
@@ -440,16 +441,7 @@ BEGIN
 
     -- Auto-reinforce writable memories surfaced by recall (never fails for readers or shared memories)
     IF v_reinforce AND v_returned_ids IS NOT NULL AND array_length(v_returned_ids, 1) > 0 THEN
-        BEGIN
-            UPDATE mind.memories
-            SET reinforcement_count = reinforcement_count + 1,
-                last_reinforced_at  = now()
-            WHERE id = ANY(v_returned_ids)
-              AND deleted_at IS NULL
-              AND (mind.current_owner() IS NULL OR owner_id = mind.current_owner());
-        EXCEPTION WHEN OTHERS THEN
-            NULL;
-        END;
+        PERFORM mind.reinforce(v_returned_ids);
     END IF;
 
     v_create_safety := CASE
@@ -666,6 +658,7 @@ BEGIN
         WHERE s.tenant_id = mind.current_tenant() AND s.namespace = v_namespace
           AND (mind.current_owner() IS NULL OR s.owner_id IS NULL OR s.owner_id = mind.current_owner())
           AND s.deleted_at IS NULL
+          AND (NOT v_context OR mind.source_eligible(s))
           AND (v_source_kind IS NULL OR s.source_kind = v_source_kind)
           AND NOT (s.uri ^@ ANY(v_excluded_prefixes))
           AND mind.can_access_uri(s.uri)

@@ -54,6 +54,7 @@ const EMBEDDED_SQL: &[(&str, &str)] = &[
     ("00_extensions_and_schema.sql", include_str!("../../sql/00_extensions_and_schema.sql")),
     ("01_tables.sql", include_str!("../../sql/01_tables.sql")),
     ("01b_acl_oauth.sql", include_str!("../../sql/01b_acl_oauth.sql")),
+    ("01c_origins.sql", include_str!("../../sql/01c_origins.sql")),
     ("02_indexes.sql", include_str!("../../sql/02_indexes.sql")),
     ("03_functions_write.sql", include_str!("../../sql/03_functions_write.sql")),
     ("03b_functions_recmem_desk.sql", include_str!("../../sql/03b_functions_recmem_desk.sql")),

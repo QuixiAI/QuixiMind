@@ -46,7 +46,7 @@ BEGIN
     INSERT INTO mind.sources (namespace, uri, source_kind, title, content, content_hash, trust, metadata)
     VALUES (
         v_ns, v_uri, 'conversation', 'Session ' || btrim(p_session_id),
-        '', mind._sha256_hex(v_uri), 'user_direct',
+        '', mind._sha256_hex(v_uri), 'external_raw',
         jsonb_build_object('session_id', btrim(p_session_id))
     )
     ON CONFLICT (tenant_id, owner_id, namespace, uri) DO UPDATE SET
@@ -210,7 +210,8 @@ BEGIN
     LEFT JOIN mind.source_chunks sc ON sc.id = d.source_chunk_id
     LEFT JOIN mind.sources s        ON s.id = sc.source_id
     LEFT JOIN mind.memories m       ON m.id = d.memory_id
-    WHERE d.session_id = btrim(p_session_id)
+    WHERE d.tenant_id=mind.current_tenant() AND d.owner_id IS NOT DISTINCT FROM mind.current_owner()
+      AND d.session_id = btrim(p_session_id)
       AND (d.pinned = TRUE OR d.expires_at IS NULL OR d.expires_at > now())
       AND (d.target_kind <> 'source_chunk' OR (s.deleted_at IS NULL AND mind.can_access_namespace(s.namespace) AND mind.can_access_uri(s.uri)))
       AND (d.target_kind <> 'memory' OR (m.deleted_at IS NULL AND mind.can_access_namespace(m.namespace)));
@@ -270,7 +271,8 @@ CREATE OR REPLACE FUNCTION mind.find_recurring_turns(
         FROM mind.source_chunks sc
         JOIN mind.sources s ON s.id = sc.source_id
         WHERE s.namespace = COALESCE(NULLIF(btrim(p_namespace), ''), 'default')
-          AND s.source_kind = 'conversation'
+          AND s.source_kind = 'conversation' AND mind.source_eligible(s)
+          AND s.owner_id IS NOT DISTINCT FROM mind.current_owner()
           AND s.deleted_at IS NULL
           AND mind.can_access_namespace(s.namespace)
           AND NOT (sc.metadata ? 'promoted_memory_id')
@@ -336,6 +338,10 @@ BEGIN
     END IF;
     PERFORM mind.require_write_access(COALESCE(p_namespace, 'default'));
 
+    IF EXISTS (SELECT FROM unnest(p_chunk_ids) cid WHERE NOT EXISTS (
+        SELECT FROM mind.source_chunks c JOIN mind.sources s ON s.id=c.source_id
+        WHERE c.id=cid AND s.namespace=p_namespace AND s.owner_id IS NOT DISTINCT FROM mind.current_owner()
+          AND mind.source_eligible(s))) THEN RAISE EXCEPTION 'untrusted or missing promotion input'; END IF;
     -- Lock target chunks in deterministic UUID order (deadlock-free) so
     -- concurrent agents/workers cannot double-promote the same chunks.
     PERFORM id
@@ -365,7 +371,7 @@ BEGIN
 
     SELECT COALESCE(jsonb_agg(jsonb_build_object(
         'ref', s.uri || '#chunk=' || sc.chunk_index,
-        'chunk_id', sc.id,
+        'chunk_id', sc.id, 'source_id', s.id,
         'trust', mind._trust_weight(s.trust)
     )), '[]'::jsonb)
     INTO v_source_refs

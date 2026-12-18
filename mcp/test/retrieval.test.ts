@@ -412,3 +412,18 @@ test("only leaves enter search and the queue, with bounded context inside the ma
     expect((await hit("Login", 1024)).chunk_index).toBeGreaterThanOrEqual(0);
   });
 });
+
+test("automatic memory requires complete, current evidence", () => withTestDb(async tx => {
+  const [source] = await tx.query("SELECT mind.ingest_source('doc','Flux capacitor') AS r");
+  const ref = JSON.stringify([{ source_id: (source.r as any).source_id }]);
+  const [m] = await tx.query<{id:string}>(`SELECT mind.remember('Flux capacitor',p_trust:='agent_inferred',
+    p_source_refs:=$1::text::jsonb)->>'memory_id' AS id`,[ref]);
+  const eligible = async () => (await tx.query("SELECT mind.eligible($1) ok",[m.id]))[0].ok;
+  expect(await eligible()).toBe(true);
+  await tx.query("SELECT mind.ingest_source('doc','Flux reactor')");
+  expect(await eligible()).toBe(false);
+  await tx.query("SELECT mind.recall('Flux capacitor')");
+  expect((await tx.query("SELECT reinforcement_count n FROM mind.memories WHERE id=$1",[m.id]))[0].n).toBe(0);
+  await tx.query("SELECT mind.remember('Flux capacitor',p_trust:='quarantined')");
+  expect((await tx.query(`SELECT mind.recall('Flux capacitor',null,'{"context":true}')->>'count' n`))[0].n).toBe("0");
+}));

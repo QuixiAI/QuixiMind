@@ -726,7 +726,7 @@ DECLARE
     v_sup_id UUID;
 BEGIN
     PERFORM mind.require_write_access();
-    SELECT * INTO v_old FROM mind.memories WHERE id = p_old_id FOR UPDATE;
+    SELECT * INTO v_old FROM mind.memories WHERE id = p_old_id AND tenant_id=mind.current_tenant() AND owner_id IS NOT DISTINCT FROM mind.current_owner() FOR UPDATE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'memory % not found', p_old_id;
     END IF;
@@ -742,7 +742,13 @@ BEGIN
     VALUES (p_old_id, p_new_id, p_reason, p_actor)
     RETURNING id INTO v_sup_id;
 
+    PERFORM mind.require_write_access(v_old.namespace);
     IF p_new_id IS NOT NULL THEN
+        IF NOT EXISTS (SELECT FROM mind.memories WHERE id=p_new_id AND namespace=v_old.namespace
+            AND tenant_id=v_old.tenant_id AND owner_id IS NOT DISTINCT FROM v_old.owner_id)
+            THEN RAISE EXCEPTION 'invalid replacement'; END IF;
+        INSERT INTO mind.origins VALUES(v_old.tenant_id,v_old.owner_id,v_old.namespace,p_new_id,'memory_id',p_old_id::text,NULL)
+        ON CONFLICT DO NOTHING;
         PERFORM mind.link(
             'memory', p_new_id::text, 'SUPERSEDES', 'memory', p_old_id::text,
             1.0, jsonb_build_object('reason', p_reason), v_old.namespace
@@ -781,7 +787,13 @@ DECLARE
     v_receipt_id  UUID;
     v_mid         UUID;
 BEGIN
+    PERFORM mind.require_write_access(p_namespace);
+    IF coalesce(cardinality(p_memory_ids),0)=0 OR EXISTS (SELECT FROM unnest(p_memory_ids) mid WHERE NOT EXISTS (
+        SELECT FROM mind.memories WHERE id=mid AND namespace=p_namespace AND tenant_id=mind.current_tenant()
+            AND owner_id IS NOT DISTINCT FROM mind.current_owner() AND deleted_at IS NULL))
+        THEN RAISE EXCEPTION 'invalid compression input'; END IF;
     v_summary_res := mind.remember(
+        p_source_refs := (SELECT jsonb_agg(jsonb_build_object('memory_id',mid)) FROM unnest(p_memory_ids) mid),
         p_content   := p_summary_content,
         p_type      := 'episodic',
         p_trust     := 'agent_inferred',
@@ -912,7 +924,10 @@ BEGIN
     UPDATE mind.memories
     SET reinforcement_count = reinforcement_count + 1,
         last_reinforced_at  = now()
-    WHERE id = ANY(p_memory_ids) AND deleted_at IS NULL;
+    WHERE id = ANY(p_memory_ids) AND deleted_at IS NULL AND tenant_id=mind.current_tenant()
+      AND owner_id IS NOT DISTINCT FROM mind.current_owner() AND mind.eligible(id)
+      AND (mind.current_principal() IS NULL OR EXISTS (SELECT FROM mind.principals
+        WHERE id=mind.current_principal() AND active AND role<>'reader' AND tenant_id=mind.current_tenant()));
 
     GET DIAGNOSTICS v_count = ROW_COUNT;
     RETURN v_count;

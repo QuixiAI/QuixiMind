@@ -67,7 +67,7 @@ export async function storeImage(
   }>(
     `SELECT mind.ingest_source_chunks(
        p_uri := $1, p_content := $2, p_chunks := $3::text::jsonb,
-       p_title := $1, p_trust := 'verified_doc'::mind.trust_tier,
+       p_title := $1, p_trust := (CASE WHEN $8::text::jsonb ? 'ingest_root' THEN 'verified_doc' ELSE 'external_raw' END)::mind.trust_tier,
        p_namespace := $4, p_force := $5, p_source_kind := 'image',
        p_mime_type := $6, p_media_metadata := $7::text::jsonb, p_metadata := $8::text::jsonb
      ) AS result`,

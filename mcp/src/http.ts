@@ -80,12 +80,15 @@ Bun.serve({
         const res = await db.withContext(auth.tenant_id, auth.principal_id, async (tx) => {
           const rows = await tx.query<{ result: Record<string, unknown> }>(
             "SELECT mind.recall($1, $2::vector, $3::text::jsonb) AS result",
-            [q, vec, JSON.stringify({ limit: fetchLimit, namespace, context, local_rerank })]
+            [q, vec, JSON.stringify({ limit: fetchLimit, namespace, context, local_rerank, reinforce: false })]
           );
           return rows[0].result;
         }, auth.owner_id ?? null);
 
-        return jsonResponse(await rankResponse(res, q, limit, rerankCfg));
+        const ranked = await rankResponse(res, q, limit, rerankCfg);
+        if (ranked.count && auth.role !== "reader") await db.withContext(auth.tenant_id, auth.principal_id,
+          tx => tx.query("SELECT mind.reinforce($1::uuid[])", [ranked.results.map(r => r.memory_id)]), auth.owner_id ?? null);
+        return jsonResponse(ranked);
       }
 
       if (url.pathname === "/ingest-image" && req.method === "POST") {
@@ -155,7 +158,7 @@ Bun.serve({
                p_confidence := $4,
                p_namespace  := $5,
                p_embedding  := $6::vector,
-               p_actor      := $7
+               p_actor      := $7, p_trust := 'agent_inferred'
              ) AS result`,
             [
               content,

@@ -48,8 +48,6 @@ const memoryTypeEnum = z.enum([
 ]);
 
 const trustTierEnum = z.enum([
-  "user_direct",
-  "verified_doc",
   "agent_inferred",
   "external_raw",
   "quarantined",
@@ -62,7 +60,7 @@ server.tool(
     uri: z.string().min(1),
     content: z.string().min(1),
     title: z.string().default(""),
-    trust: trustTierEnum.default("verified_doc"),
+    trust: trustTierEnum.default("external_raw"),
     aliases: z.array(z.string()).default([]),
     owner_id: z.string().nullable().optional(),
     namespace: z.string().default("default"),
@@ -172,7 +170,7 @@ server.tool(
     title: z.string().optional(),
     confidence: z.number().min(0).max(1).default(0.6),
     importance: z.number().min(0).max(1).default(0.5),
-    trust: trustTierEnum.default("user_direct"),
+    trust: trustTierEnum.default("agent_inferred"),
     aliases: z.array(z.string()).default([]),
     owner_id: z.string().optional(),
     namespace: z.string().default("default"),
@@ -243,7 +241,7 @@ server.tool(
   async ({ query, limit, owner_id, tenant_id, ...filters }) => {
     const vecLiteral = await tryEmbedOne(query, "search_query", embedCfg);
     const fetchLimit = rerankCfg.url ? Math.min(100, limit * 3) : limit;
-    const opts = { ...filters, types: filters.types?.length ? filters.types : undefined, limit: fetchLimit };
+    const opts = { ...filters, reinforce: false, types: filters.types?.length ? filters.types : undefined, limit: fetchLimit };
 
     const res = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
       const [row] = await tx.query<{ result: Record<string, unknown> }>(
@@ -253,7 +251,10 @@ server.tool(
       return row.result;
     }, owner_id ?? DEFAULT_OWNER);
 
-    return jsonText({ ...await rankResponse(res, query, limit, rerankCfg), engine: db.kind });
+    const ranked = await rankResponse(res, query, limit, rerankCfg);
+    if (ranked.count) await db.withContext(tenant_id, DEFAULT_PRINCIPAL,
+      tx => tx.query("SELECT mind.reinforce($1::uuid[])", [ranked.results.map(r => r.memory_id)]), owner_id ?? DEFAULT_OWNER);
+    return jsonText({ ...ranked, engine: db.kind });
   }
 );
 

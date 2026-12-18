@@ -304,6 +304,8 @@ BEGIN
         ASSERT (v_desk->>'count')::int = 1, 'Pinned turn should appear on sess_1 desk';
         ASSERT mind.desk_clear('sess_1', FALSE) = 0, 'Unpinned clear must preserve pinned desk item';
 
+        ASSERT jsonb_array_length(mind.find_recurring_turns(0.40, 2))=0, 'Raw transcripts require review';
+        UPDATE mind.sources SET trust='user_direct' WHERE tenant_id=mind.current_tenant() AND uri IN ('session:sess_1','session:sess_2');
         v_rec := mind.find_recurring_turns(0.40, 2);
         ASSERT jsonb_array_length(v_rec) >= 1, 'find_recurring_turns should detect repeated Postgres theme';
 
