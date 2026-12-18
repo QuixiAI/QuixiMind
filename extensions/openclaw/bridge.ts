@@ -13,6 +13,11 @@ export type Options = {
   tokenEnv?: string;
   autoRecall?: boolean;
   deepRecall?: Mode;
+  learning?: boolean;
+  reviewInterval?: number;
+  reviewLimit?: number;
+  reviewModel?: string;
+  policy?: "manual"|"always"|"trusted";
   captureTranscript?: boolean;
   projectId?: string;
 };

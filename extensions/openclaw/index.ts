@@ -1,4 +1,4 @@
-import {turns} from "./learning.js";
+import {Reviewer,turns} from "./learning.js";
 import type { OpenClawPluginApi, OpenClawPluginToolContext } from "openclaw/plugin-sdk/plugin-entry";
 import { isIncognitoSessionKey } from "openclaw/plugin-sdk/routing";
 import { Type } from "typebox";
@@ -42,7 +42,7 @@ const toolResult = (value: unknown) => ({
 });
 const fact = Type.Object({
   kind: Type.Union(
-    ["fact", "decision", "preference", "commitment", "correction", "intent"].map((k) => Type.Literal(k)),
+    ["fact", "decision", "preference", "commitment", "correction", "intent", "procedural"].map((k) => Type.Literal(k)),
   ),
   content: Type.String({ maxLength: 2000 }),
   keywords: Type.Optional(Type.Array(Type.String())),
@@ -269,6 +269,7 @@ export function register(api: OpenClawPluginApi, bridge = createBridge((api.plug
         ...scope(ctx),
         session_id: ctx.sessionId ?? ctx.sessionKey,
         participant_id: ctx.memoryAudience?.requesterProfileId,
+        policy:cfg.policy,
         flush_id: ctx.memoryFlush.flushId,
         facts: a.facts,
         verified_quotes,
@@ -361,21 +362,42 @@ export function register(api: OpenClawPluginApi, bridge = createBridge((api.plug
   );
 
   const recorded=new Map<string,Set<string>>();
-  api.on("agent_end", async (event, ctx) => {
-    if (!cfg.captureTranscript || !event.success || !allowed(ctx) || !ctx.sessionId || ctx.readOnly) return;
+  const reviewer=new Reviewer(cfg.reviewInterval,cfg.reviewLimit);
+  async function finish(messages:unknown[],ctx:Audience & {sessionId?:string;readOnly?:boolean;activeProjectKeys?:string[];jobId?:string;turnTainted?:boolean|"unknown";trigger?:string},force:boolean){
+    const learn=cfg.learning && cfg.policy!=="manual";
+    if ((!cfg.captureTranscript && !learn) || !allowed(ctx) || !ctx.sessionId || ctx.readOnly || ctx.jobId || ctx.turnTainted ||
+      /(?:cron|subagent|heartbeat|fork)/i.test([ctx.trigger,ctx.sessionKey].join(" "))) return;
     const params={session_id:ctx.sessionId,participant_id:ctx.memoryAudience?.requesterProfileId,project_id:project(ctx.activeProjectKeys)};
     const scopeKey=JSON.stringify([ctx.agentId,params]);
     if(recorded.size>=128 && !recorded.has(scopeKey))recorded.delete(recorded.keys().next().value!);
     const ids=recorded.get(scopeKey)??new Set<string>();
     recorded.set(scopeKey,ids);
     const call=bridge.forAgent(ctx.agentId!);
-    for(const msg of turns(event.messages)){
+    const input=turns(messages);
+    if(cfg.captureTranscript) for(const msg of input){
       if(ids.has(msg.message_id))continue;
       assertCurrent(ctx);
       await call("provider",{action:"record",...params,...msg});
       ids.add(msg.message_id);
     }
+    if(learn)try{
+      await reviewer.review(scopeKey,input,force,async prompt=>{
+        assertCurrent(ctx);
+        const res=await api.runtime.llm.complete({messages:[{role:"user",content:prompt}],purpose:"quiximind.review",
+          ...(cfg.reviewModel?{model:cfg.reviewModel}:{}),maxTokens:1024,signal:AbortSignal.timeout(8000)});
+        return res.text;
+      },data=>{
+        assertCurrent(ctx);
+        return call("flush",{...params,...data,policy:cfg.policy});
+      });
+    }catch{api.logger.warn("QuixiMind review deferred");}
+  }
+  api.on("agent_end",async(event,ctx)=>{if(event.success)await finish(event.messages,ctx,false);});
+  api.on("before_compaction",(event,ctx)=>finish(event.messages??[],ctx,true));
+  api.on("before_reset",(event,ctx)=>finish(event.messages??[],ctx,true));
+  api.on("session_end",({sessionId})=>{
+    for(const map of [recorded,seen,snapshots])for(const k of map.keys())if(k.includes(JSON.stringify(sessionId)))map.delete(k);
   });
-  api.on("gateway_stop", () => bridge.close());
+  api.on("gateway_stop", () => {reviewer.clear();return bridge.close();});
 }
 export default { id, name: "QuixiMind", kind: "memory", register: (api: OpenClawPluginApi) => register(api) };
