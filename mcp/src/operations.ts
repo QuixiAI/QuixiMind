@@ -27,7 +27,9 @@ const fact = z.object({
     .max(12)
     .default([]),
 });
+const sqlActions = {profile:"profile_action"} as const;
 export const operations = {
+  profile:z.object({...scope,action:z.enum(["show","pin","unpin","refresh"]).default("show"),id:z.string().uuid().optional(),revision:z.string().optional(),ids:z.array(z.string().uuid()).optional()}),
   provider,
   flush: z.object({
     ...scope,
@@ -58,6 +60,7 @@ export const operations = {
     limit: z.number().int().min(1).max(32).optional(),
     token_budget: z.number().int().min(0).max(16000).optional(),
     mmr: z.boolean().optional(),
+    preferences:z.boolean().optional(),
     seen_ids: z.array(z.string()).max(500).optional(),
     seen_uris: z.array(z.string()).max(500).optional(),
   }),
@@ -72,7 +75,14 @@ export async function operate(
   action: keyof typeof operations,
   input: unknown,
 ) {
-  const args = operations[action].parse(input);
+  if(Object.hasOwn(sqlActions,action)){
+    const fn=sqlActions[action as keyof typeof sqlActions];
+    return db.withContext(tenant,principal,async tx=>{
+      const [row]=await tx.query(`SELECT mind.${fn}($1::text::jsonb) result`,[JSON.stringify(operations[action].parse(input))]);
+      return row.result;
+    },owner);
+  }
+  const args = operations[action as Exclude<typeof action,keyof typeof sqlActions>].parse(input);
   if (action === "provider")
     return db.withContext(tenant, principal, (tx) => providerRequest(tx, cfg, provider.parse(args)), owner);
   if ("facts" in args) {
@@ -149,10 +159,10 @@ export async function cli(action: keyof typeof operations | "roots" | "forget-or
       "no-mmr": { type: "boolean" },
     },
   });
-  const verb = action === "intent" ? positionals.shift() : undefined;
+  const verb = action === "intent" || Object.hasOwn(sqlActions,action) ? positionals.shift() : undefined;
   const args = {
     action: verb,
-    id: verb === "cancel" || verb === "complete" ? positionals[0] : undefined,
+    id: ["pin","unpin"].includes(verb ?? "") || verb === "cancel" || verb === "complete" ? positionals[0] : undefined,
     message: verb === "create" ? positionals.join(" ") : undefined,
     channel: v.channel,
     turn_id: v["turn-id"],

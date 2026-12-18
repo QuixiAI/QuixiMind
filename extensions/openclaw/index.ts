@@ -58,6 +58,7 @@ const fact = Type.Object({
 export function register(api: OpenClawPluginApi, bridge = createBridge((api.pluginConfig ?? {}) as Options)) {
   const cfg = (api.pluginConfig as Options) ?? {};
   const project = (keys?: readonly string[]) => cfg.projectId ?? keys?.[0];
+  const snapshots = new Map<string,{revision:string;ids:string[]}>();
   const seen = new Map<string, string[]>();
   const scope = (ctx: OpenClawPluginToolContext) => ({
     session_id: ctx.sessionId,
@@ -303,11 +304,17 @@ export function register(api: OpenClawPluginApi, bridge = createBridge((api.plug
           channel: ctx.channel,
         };
         const cacheKey = JSON.stringify([ctx.agentId, session, params.project_id]);
+        const profile = await call("profile",{...params,...snapshots.get(cacheKey)});
+        check();
+        const idsPinned=profile.items.map((row:{memory_id:string})=>row.memory_id);
+        if(snapshots.size>=256) snapshots.delete(snapshots.keys().next().value!);
+        snapshots.set(cacheKey,{revision:profile.revision,ids:idsPinned});
         const plan = await call("context", {
+          preferences:false,
           ...params,
           query,
           turn_id: ctx.readOnly ? undefined : ctx.runId,
-          seen_ids: seen.get(cacheKey) ?? [],
+          seen_ids: [...idsPinned,...(seen.get(cacheKey) ?? [])],
         });
         check();
         const deep = await deepRecall(
@@ -332,13 +339,13 @@ export function register(api: OpenClawPluginApi, bridge = createBridge((api.plug
           3000 - plan.estimated_tokens,
         );
         check();
-        if (!plan.count && !deep.length) return;
+        if (!idsPinned.length && !plan.count && !deep.length) return;
         const ids = plan.items.flatMap((item: any) =>
           item.citations.map((r: any) => r.memory_id ?? r.chunk_id).filter(Boolean),
         );
         if (seen.size >= 256) seen.delete(seen.keys().next().value!);
         seen.set(cacheKey, [...(seen.get(cacheKey) ?? []), ...ids].slice(-200));
-        const data = JSON.stringify({ items: plan.items, deep })
+        const data = JSON.stringify({ profile:profile.items, items: plan.items, deep })
           .replaceAll("<", "\\u003c")
           .replaceAll(">", "\\u003e");
         return {

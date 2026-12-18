@@ -63,6 +63,7 @@ const EMBEDDED_SQL: &[(&str, &str)] = &[
     ("04b_context.sql", include_str!("../../sql/04b_context.sql")),
     ("04c_capture.sql", include_str!("../../sql/04c_capture.sql")),
     ("04d_forget.sql", include_str!("../../sql/04d_forget.sql")),
+    ("04e_profile.sql", include_str!("../../sql/04e_profile.sql")),
     ("05_functions_queues.sql", include_str!("../../sql/05_functions_queues.sql")),
     ("05b_functions_doctor.sql", include_str!("../../sql/05b_functions_doctor.sql")),
     ("06_views.sql", include_str!("../../sql/06_views.sql")),
@@ -118,6 +119,11 @@ enum Commands {
     },
     /// List, trust or untrust a folder
     Roots {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Show, pin, unpin or refresh core memory
+    Profile {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -391,6 +397,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Ingest { args } => Some(("ingest", args.clone())),
         Commands::Context { args } => Some(("context", args.clone())),
         Commands::Roots { args } => Some(("roots", args.clone())),
+        Commands::Profile { args } => Some(("profile", args.clone())),
         Commands::Intent { args } => Some(("intent", args.clone())),
         Commands::ForgetOrigin { args } => Some(("forget-origin", args.clone())),
         Commands::Search { args } => Some(("search", args.clone())),
@@ -752,6 +759,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         | Commands::Ingest { .. }
         | Commands::Context { .. }
         | Commands::Roots { .. }
+        | Commands::Profile { .. }
         | Commands::Intent { .. }
         | Commands::ForgetOrigin { .. }
         | Commands::Search { .. } => unreachable!(),

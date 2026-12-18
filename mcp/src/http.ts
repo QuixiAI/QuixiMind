@@ -64,7 +64,7 @@ Bun.serve({
       return jsonResponse({ error: "unauthorized", reason: auth.reason }, 401);
     }
 
-    const isWrite = req.method === "POST" && !["/search-sources", "/context", "/intent"].includes(url.pathname);
+    const isWrite = req.method === "POST" && !["/search-sources", "/context", "/intent", "/profile"].includes(url.pathname);
     if (isWrite && auth.role === "reader") {
       return jsonResponse({ error: "forbidden", reason: "reader_role_cannot_write" }, 403);
     }
@@ -75,6 +75,7 @@ Bun.serve({
         if ((action === "flush" || action === "provider") && auth.role !== "admin") return jsonResponse({error:"host_only"},403);
         const body = await req.json() as Record<string,unknown>;
         if (auth.role === "reader" && (body?.turn_id || (action==="intent" && body?.action!=="list"))) return jsonResponse({ error:"reader_role_cannot_write" },403);
+        if(action==="profile" && body?.action && body.action!=="show" && auth.role!=="admin") return jsonResponse({error:"admin_only"},403);
         const parsed = operations[action].safeParse(body);
         if (!parsed.success) return jsonResponse({ error: "invalid_request", issues: parsed.error.issues }, 400);
         return jsonResponse(await operate(db, embedCfg, auth.tenant_id, auth.principal_id, auth.owner_id ?? null, action, parsed.data));

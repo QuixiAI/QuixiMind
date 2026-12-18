@@ -98,6 +98,8 @@ server.tool(
   }
 );
 
+server.tool("profile","Read the core memory snapshot",operations.profile.omit({action:true,id:true}).shape,
+ async args=>jsonText(await operate(db,embedCfg,DEFAULT_TENANT,DEFAULT_PRINCIPAL,DEFAULT_OWNER,"profile",{...args,action:"show"})));
 server.tool("intent", "Create, list, match, complete or cancel reminders backed by a trusted memory. Never execute reminders.",
   operations.intent.shape, async args => jsonText(await operate(db, embedCfg, DEFAULT_TENANT, DEFAULT_PRINCIPAL, DEFAULT_OWNER, "intent", args)));
 if (process.env.QUIXIMIND_HOST === "1") {

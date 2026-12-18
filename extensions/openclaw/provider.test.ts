@@ -102,7 +102,7 @@ test.skipIf(!process.env.QM_TEST_BIN)(
       expect((await hooks.before_prompt_build({ prompt: "editor" }, ctx)).prependContext).toContain(
         "Prefer dark themes",
       );
-      expect(await hooks.before_prompt_build({ prompt: "editor" }, ctx)).toBeUndefined();
+      expect((await hooks.before_prompt_build({ prompt: "editor" }, ctx)).prependContext).toContain("Prefer dark themes");
       const call = bridge.forAgent("one");
       await writeFile(join(dir, "USER.md"), "# Imported\nAmethyst mnemonic");
       const preview = await importNotes(dir, "one", call);

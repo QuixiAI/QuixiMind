@@ -24,7 +24,8 @@ BEGIN
       FROM mind.memories m LEFT JOIN mind.desk_items d ON d.memory_id=m.id AND d.session_id=opts->>'session_id'
         AND d.tenant_id=mind.current_tenant() AND d.owner_id IS NOT DISTINCT FROM mind.current_owner()
         AND (d.pinned OR d.expires_at IS NULL OR d.expires_at>now())
-      WHERE (m.type='preference' OR d.id IS NOT NULL) AND m.namespace=ns AND m.tenant_id=mind.current_tenant()
+      WHERE ((m.type='preference' AND coalesce((opts->>'preferences')::boolean,true)) OR d.id IS NOT NULL)
+        AND NOT (seen ? m.id::text) AND m.namespace=ns AND m.tenant_id=mind.current_tenant()
         AND (m.metadata->>'project_id' IS NOT DISTINCT FROM opts->>'project_id'
           OR (m.type='preference' AND m.metadata->>'project_id' IS NULL)) AND mind.eligible(m.id)
       UNION ALL
@@ -32,11 +33,12 @@ BEGIN
         jsonb_build_object('chunk_id',c.id,'uri',s.uri,'source_id',s.id,'snippet',c.content,
           'line_start',c.line_start,'line_end',c.line_end,'evidence_kind','desk','score',0.04)
       FROM mind.desk_items d JOIN mind.source_chunks c ON c.id=d.source_chunk_id JOIN mind.sources s ON s.id=c.source_id
-      WHERE d.session_id=opts->>'session_id' AND d.tenant_id=mind.current_tenant()
+      WHERE NOT (seen ? c.id::text OR seen ? s.id::text OR coalesce(opts->'seen_uris','[]') ? s.uri)
+        AND d.session_id=opts->>'session_id' AND d.tenant_id=mind.current_tenant()
         AND d.owner_id IS NOT DISTINCT FROM mind.current_owner() AND s.namespace=ns AND mind.source_eligible(s)
         AND (d.pinned OR d.expires_at IS NULL OR d.expires_at>now())
         AND s.metadata->>'project_id' IS NOT DISTINCT FROM opts->>'project_id'
-      ORDER BY priority,id LIMIT 8
+      ORDER BY priority,id LIMIT 64
     ) extra;
     -- Only a host-supplied turn ID enables delivery. Preview requests and
     -- ordinary search are side-effect free.
@@ -54,7 +56,7 @@ BEGIN
         END LOOP;
     END IF;
     pool := pool || (mind.recall(query,embedding,params)->'results') || (mind.search_sources(query,embedding,params)->'results');
-    FOR h IN SELECT value FROM jsonb_array_elements(mind.diversify(pool,32,coalesce((opts->>'mmr')::boolean,true))) LOOP
+    FOR h IN SELECT value FROM jsonb_array_elements(mind.diversify(pool,100,coalesce((opts->>'mmr')::boolean,true))) LOOP
         EXIT WHEN jsonb_array_length(items)>=n;
         CONTINUE WHEN EXISTS (SELECT FROM jsonb_array_elements(h->'citations') x
           WHERE seen ? coalesce(x->>'memory_id',x->>'chunk_id',x->>'source_id')

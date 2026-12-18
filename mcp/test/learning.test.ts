@@ -1,0 +1,39 @@
+import { expect, test } from "bun:test";
+import { openMindDb, type QueryRunner } from "../src/db.js";
+async function withTestDb(run: (tx: QueryRunner) => Promise<void>, model = "") {
+  const env = { ...process.env };
+  process.env.QUIXIMIND_ENGINE = process.env.QM_TEST_URL ? "postgres" : "pglite";
+  process.env.DATABASE_URL = process.env.QM_TEST_URL ?? "";
+  process.env.QUIXIMIND_DATA_DIR = "memory://";
+  const db = await openMindDb(model).finally(() => {
+    for (const k of ["QUIXIMIND_ENGINE", "DATABASE_URL", "QUIXIMIND_DATA_DIR"]) {
+      if (env[k] === undefined) delete process.env[k];
+      else process.env[k] = env[k];
+    }
+  });
+  try {
+    await db.withContext("test-" + crypto.randomUUID(), null, async tx => {
+      await tx.query("SAVEPOINT test_data");
+      await run(tx);
+      await tx.query("ROLLBACK TO test_data");
+    }, null);
+  } finally {
+    await db.close();
+  }
+}
+async function run(tx:QueryRunner,sql:string,...args:unknown[]){
+ return (await tx.query<{r:any}>(`SELECT ${sql} r`,args))[0].r;
+}
+test("12 preferences, seen backfill, frozen membership and live revocation",()=>withTestDb(async tx=>{
+ await tx.query("SELECT mind.remember(format('option %s',n),'preference') FROM generate_series(1,12) n");
+ const context=(opts:object)=>run(tx,"mind.context('Hello',null,$1::text::jsonb)",JSON.stringify(opts));
+ const first=await context({});
+ expect(first.count).toBe(8);
+ expect((await context({limit:16})).count).toBe(12);
+ expect((await context({seen_ids:first.items.map((i:any)=>i.citations[0].memory_id)})).count).toBe(4);
+ const p=await run(tx,"mind.profile()");
+ const ids=p.items.map((m:any)=>m.memory_id);
+ expect(ids.length).toBe(12);
+ await tx.query("SELECT mind.remember('new','preference'),mind.forget($1)",[ids[0]]);
+ expect((await run(tx,"mind.profile($1::text::jsonb)",JSON.stringify({ids,revision:p.revision}))).items.length).toBe(11);
+}));

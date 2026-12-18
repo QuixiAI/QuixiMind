@@ -262,7 +262,7 @@ BEGIN
         WHERE m.tenant_id = mind.current_tenant() AND m.namespace = v_namespace
           AND (mind.current_owner() IS NULL OR m.owner_id IS NULL OR m.owner_id = mind.current_owner())
           AND m.deleted_at IS NULL
-          AND (NOT v_context OR (NOT m.metadata ? 'evidence_only' AND mind.eligible(m.id)))
+          AND (NOT v_context OR (NOT coalesce(p_opts->'seen_ids','[]') ? m.id::text AND NOT m.metadata ? 'evidence_only' AND mind.eligible(m.id)))
           AND ((NOT v_context AND NOT p_opts ? 'project_id') OR m.metadata->>'project_id' IS NOT DISTINCT FROM p_opts->>'project_id')
           AND m.valid_from <= now()
           AND (v_include_superseded OR (m.status = 'active' AND (m.valid_until IS NULL OR m.valid_until > now())))
@@ -996,7 +996,9 @@ BEGIN
         WHERE (ca.id IS NOT NULL OR v.source_id IS NOT NULL OR f.source_id IS NOT NULL
                OR n.source_id IS NOT NULL OR g.source_id IS NOT NULL)
           AND (NOT COALESCE(p_opts ? 'relation_path',false) OR g.source_id IS NOT NULL)
-          AND (NOT v_context OR NOT COALESCE((p_opts->'seen_uris') ? ls.uri, false))
+          AND (NOT v_context OR NOT (COALESCE((p_opts->'seen_uris') ? ls.uri, false)
+               OR coalesce(p_opts->'seen_ids','[]') ? ls.id::text
+               OR coalesce(coalesce(p_opts->'seen_ids','[]') ? coalesce(cc.id,v.chunk_id,f.chunk_id,first_c.id)::text,false)))
           AND (ca.id IS NOT NULL OR v.source_id IS NOT NULL OR f.source_id IS NOT NULL
                OR first_c.id IS NOT NULL
                OR (n.source_id IS NOT NULL AND v_language IS NULL AND v_modality IS NULL))
