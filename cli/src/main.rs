@@ -187,6 +187,23 @@ enum Commands {
         #[arg(long)]
         apply: bool,
     },
+    /// Register or update an owner (agent, user, role, team, service) in mind.owners
+    UpsertOwner {
+        id: String,
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long, default_value = "agent")]
+        kind: String,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// List registered owners in the current tenant
+    ListOwners {
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        include_inactive: bool,
+    },
     /// Print tenant/namespace statistics
     Stats {
         #[arg(long, default_value = "default")]
@@ -445,6 +462,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Repair { apply } => {
             let row = client
                 .query_one("SELECT mind.repair($1)", &[&apply])
+                .await?;
+            row.get(0)
+        }
+        Commands::UpsertOwner {
+            id,
+            name,
+            kind,
+            description,
+        } => {
+            let row = client
+                .query_one(
+                    "SELECT mind.upsert_owner($1, $2, $3, $4)",
+                    &[&id, &name, &kind, &description],
+                )
+                .await?;
+            row.get(0)
+        }
+        Commands::ListOwners {
+            kind,
+            include_inactive,
+        } => {
+            let active_only = !include_inactive;
+            let row = client
+                .query_one("SELECT mind.list_owners($1, $2)", &[&kind, &active_only])
                 .await?;
             row.get(0)
         }

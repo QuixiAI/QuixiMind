@@ -672,6 +672,49 @@ server.tool(
 );
 
 server.tool(
+  "upsert_owner",
+  "Register or update an owner (agent, user, role, team, or service) with a name and description.",
+  {
+    id: z.string().min(1),
+    name: z.string().default(""),
+    kind: z.enum(["agent", "user", "role", "team", "service"]).default("agent"),
+    description: z.string().default(""),
+    active: z.boolean().default(true),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ id, name, kind, description, active, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        "SELECT mind.upsert_owner($1, $2, $3, $4, '{}'::jsonb, $5) AS result",
+        [id, name, kind, description, active]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
+  "list_owners",
+  "List registered owners (agents, users, roles, teams, services) in the current tenant.",
+  {
+    kind: z.enum(["agent", "user", "role", "team", "service"]).optional(),
+    active_only: z.boolean().default(true),
+    tenant_id: z.string().default(DEFAULT_TENANT),
+  },
+  async ({ kind, active_only, tenant_id }) => {
+    const result = await db.withContext(tenant_id, DEFAULT_PRINCIPAL, async (tx) => {
+      const [row] = await tx.query<{ result: unknown }>(
+        "SELECT mind.list_owners($1, $2) AS result",
+        [kind ?? null, active_only]
+      );
+      return row.result;
+    });
+    return jsonText(result);
+  }
+);
+
+server.tool(
   "stats",
   "Return QuixiMind brain telemetry for a tenant and namespace.",
   {

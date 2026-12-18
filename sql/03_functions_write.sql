@@ -32,6 +32,51 @@ BEGIN
 END;
 $$;
 
+-- Register or update an owner (agent, user, role, team, service) in mind.owners
+CREATE OR REPLACE FUNCTION mind.upsert_owner(
+    p_id          TEXT,
+    p_name        TEXT DEFAULT '',
+    p_kind        TEXT DEFAULT 'agent',
+    p_description TEXT DEFAULT '',
+    p_metadata    JSONB DEFAULT '{}'::jsonb,
+    p_active      BOOLEAN DEFAULT TRUE
+) RETURNS JSONB LANGUAGE plpgsql AS $$
+DECLARE
+    v_tenant TEXT := mind.current_tenant();
+    v_id     TEXT := btrim(COALESCE(p_id, ''));
+BEGIN
+    IF v_tenant IS NULL THEN
+        RAISE EXCEPTION 'mind.tenant_id must be set before registering owners';
+    END IF;
+    IF v_id = '' THEN
+        RAISE EXCEPTION 'owner id cannot be empty';
+    END IF;
+
+    INSERT INTO mind.owners (tenant_id, id, kind, name, description, active, metadata)
+    VALUES (
+        v_tenant, v_id, COALESCE(NULLIF(btrim(p_kind), ''), 'agent'),
+        COALESCE(p_name, ''), COALESCE(p_description, ''),
+        COALESCE(p_active, TRUE), COALESCE(p_metadata, '{}'::jsonb)
+    )
+    ON CONFLICT (tenant_id, id) DO UPDATE SET
+        kind        = EXCLUDED.kind,
+        name        = CASE WHEN EXCLUDED.name <> '' THEN EXCLUDED.name ELSE mind.owners.name END,
+        description = CASE WHEN EXCLUDED.description <> '' THEN EXCLUDED.description ELSE mind.owners.description END,
+        active      = EXCLUDED.active,
+        metadata    = mind.owners.metadata || EXCLUDED.metadata,
+        updated_at  = now();
+
+    RETURN jsonb_build_object(
+        'tenant_id', v_tenant,
+        'id', v_id,
+        'kind', COALESCE(NULLIF(btrim(p_kind), ''), 'agent'),
+        'name', COALESCE(p_name, ''),
+        'description', COALESCE(p_description, ''),
+        'active', COALESCE(p_active, TRUE)
+    );
+END;
+$$;
+
 -- Helper: canonical dedupe key for an evidence source object
 CREATE OR REPLACE FUNCTION mind._source_dedupe_key(p_source JSONB)
 RETURNS TEXT LANGUAGE sql IMMUTABLE AS $$

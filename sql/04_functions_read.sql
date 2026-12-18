@@ -771,6 +771,26 @@ RETURNS JSONB LANGUAGE sql STABLE AS $$
       AND mb.status = 'active' AND mb.deleted_at IS NULL;
 $$;
 
+-- List registered owners (agents, users, roles, teams, services) for the current tenant
+CREATE OR REPLACE FUNCTION mind.list_owners(
+    p_kind        TEXT DEFAULT NULL,
+    p_active_only BOOLEAN DEFAULT TRUE
+) RETURNS JSONB LANGUAGE sql STABLE AS $$
+    SELECT COALESCE(jsonb_agg(jsonb_build_object(
+        'id', id,
+        'kind', kind,
+        'name', name,
+        'description', description,
+        'active', active,
+        'metadata', metadata,
+        'created_at', created_at,
+        'updated_at', updated_at
+    ) ORDER BY kind ASC, id ASC), '[]'::jsonb)
+    FROM mind.owners
+    WHERE (NULLIF(btrim(COALESCE(p_kind, '')), '') IS NULL OR kind = p_kind)
+      AND (NOT COALESCE(p_active_only, TRUE) OR active = TRUE);
+$$;
+
 -- ----------------------------------------------------------------------------
 -- 6. mind.stats — quick brain telemetry
 -- ----------------------------------------------------------------------------

@@ -29,6 +29,23 @@ INSERT INTO mind.config (tenant_id, key, value, description) VALUES
 ON CONFLICT (tenant_id, key) DO NOTHING;
 
 -- ----------------------------------------------------------------------------
+-- Owner Directory (non-blocking lookup table for agents, users, roles, teams)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS mind.owners (
+    tenant_id   TEXT NOT NULL DEFAULT mind.current_tenant(),
+    id          TEXT NOT NULL CHECK (btrim(id) <> ''),
+    kind        TEXT NOT NULL DEFAULT 'agent'
+                CHECK (kind IN ('agent', 'user', 'role', 'team', 'service')),
+    name        TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    active      BOOLEAN NOT NULL DEFAULT TRUE,
+    metadata    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, id)
+);
+
+-- ----------------------------------------------------------------------------
 -- Layer 1: Verbatim Sources & Chunks (The Filing Cabinet)
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS mind.sources (

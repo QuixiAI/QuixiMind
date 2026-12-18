@@ -384,6 +384,13 @@ BEGIN
         ASSERT (v_f->>'forgotten')::boolean = FALSE, 'agent:2 must NOT be able to forget agent:1 private memory';
 
         PERFORM mind.set_owner(NULL, true);
+
+        -- Verify mind.owners registry & RLS isolation
+        PERFORM mind.upsert_owner('role:sales', 'Sales Agents', 'role', 'Shared memory for outbound sales agents');
+        ASSERT jsonb_array_length(mind.list_owners('role')) = 1, 'tenant_alpha should see registered role:sales owner';
+        PERFORM mind.set_tenant('tenant_beta', true);
+        ASSERT jsonb_array_length(mind.list_owners()) = 0, 'tenant_beta must not see tenant_alpha owners';
+        PERFORM mind.set_tenant('tenant_alpha', true);
     END;
 
     RAISE NOTICE 'QuixiMind pure-SQL + multi-tenant RLS + owner_id + ACL + Code/Intent + RecMem/Desk + Doctor smoke test PASSED!';

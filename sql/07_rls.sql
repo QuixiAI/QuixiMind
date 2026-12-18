@@ -19,6 +19,7 @@ DECLARE
     v_tbl TEXT;
     v_tenant_only_tables TEXT[] := ARRAY[
         'config',
+        'owners',
         'principals',
         'oauth_tokens',
         'memory_sources',
