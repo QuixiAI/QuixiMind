@@ -1,3 +1,4 @@
+import { operate, operations } from "./operations.js";
 import { prepareImage, storeImage, decodeImage, imageQuery, InvalidImage } from "./images.js";
 import { openMindDb } from "./db.js";
 import { documentText, loadServiceEmbeddings, tryEmbedOne } from "./embed.js";
@@ -61,12 +62,18 @@ Bun.serve({
       return jsonResponse({ error: "unauthorized", reason: auth.reason }, 401);
     }
 
-    const isWrite = req.method === "POST" && url.pathname !== "/search-sources";
+    const isWrite = req.method === "POST" && !["/search-sources", "/context"].includes(url.pathname);
     if (isWrite && auth.role === "reader") {
       return jsonResponse({ error: "forbidden", reason: "reader_role_cannot_write" }, 403);
     }
 
     try {
+      const action = url.pathname.slice(1) as keyof typeof operations;
+      if (req.method === "POST" && Object.hasOwn(operations, action)) {
+        const parsed = operations[action].safeParse(await req.json());
+        if (!parsed.success) return jsonResponse({ error: "invalid_request", issues: parsed.error.issues }, 400);
+        return jsonResponse(await operate(db, embedCfg, auth.tenant_id, auth.principal_id, auth.owner_id ?? null, action, parsed.data));
+      }
       if (url.pathname === "/recall" && req.method === "GET") {
         const q = url.searchParams.get("q") ?? "";
         const limit = Number(url.searchParams.get("limit") ?? "10");

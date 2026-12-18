@@ -427,3 +427,13 @@ test("automatic memory requires complete, current evidence", () => withTestDb(as
   await tx.query("SELECT mind.remember('Flux capacitor',p_trust:='quarantined')");
   expect((await tx.query(`SELECT mind.recall('Flux capacitor',null,'{"context":true}')->>'count' n`))[0].n).toBe("0");
 }));
+
+test("context merges citations, honors seen IDs and a hard budget", () => withTestDb(async tx => {
+  await tx.query("SELECT mind.remember('Use tabs', 'preference'), mind.remember('Use   tabs', 'preference')");
+  const context = async (opts={}) => (await tx.query<{r:any}>("SELECT mind.context('hello',null,$1::text::jsonb) r",[JSON.stringify(opts)]))[0].r;
+  const result = await context();
+  expect(result.count).toBe(1);
+  expect(result.items[0].citations.length).toBe(2);
+  expect((await context({token_budget:1})).count).toBe(0);
+  expect((await context({seen_ids:result.items[0].citations.map((c:any)=>c.memory_id)})).count).toBe(0);
+}));

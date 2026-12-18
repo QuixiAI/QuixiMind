@@ -58,7 +58,9 @@ const EMBEDDED_SQL: &[(&str, &str)] = &[
     ("02_indexes.sql", include_str!("../../sql/02_indexes.sql")),
     ("03_functions_write.sql", include_str!("../../sql/03_functions_write.sql")),
     ("03b_functions_recmem_desk.sql", include_str!("../../sql/03b_functions_recmem_desk.sql")),
+    ("03c_diversity.sql", include_str!("../../sql/03c_diversity.sql")),
     ("04_functions_read.sql", include_str!("../../sql/04_functions_read.sql")),
+    ("04b_context.sql", include_str!("../../sql/04b_context.sql")),
     ("05_functions_queues.sql", include_str!("../../sql/05_functions_queues.sql")),
     ("05b_functions_doctor.sql", include_str!("../../sql/05b_functions_doctor.sql")),
     ("06_views.sql", include_str!("../../sql/06_views.sql")),
@@ -104,6 +106,11 @@ enum Commands {
     },
     /// Index a file or folder with embeddings by default
     Ingest {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Build cited context for a query
+    Context {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -365,6 +372,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(("worker", if *once { vec!["--once".into()] } else { vec![] }))
         }
         Commands::Ingest { args } => Some(("ingest", args.clone())),
+        Commands::Context { args } => Some(("context", args.clone())),
         Commands::Search { args } => Some(("search", args.clone())),
         _ => None,
     };
@@ -722,6 +730,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         | Commands::Http
         | Commands::Worker { .. }
         | Commands::Ingest { .. }
+        | Commands::Context { .. }
         | Commands::Search { .. } => unreachable!(),
         Commands::Doctor { namespace } => {
             let row = client

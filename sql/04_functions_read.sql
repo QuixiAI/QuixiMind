@@ -189,13 +189,16 @@ BEGIN
                 OR (matches >= 2 AND coverage >= 0.6 AND (cosine >= 0.55 OR kind = 'keyword_exact'))
             )
         )
-        ORDER BY priority DESC, local_score DESC, pos LIMIT p_limit
+        ORDER BY priority DESC, local_score DESC, pos LIMIT 100
     )
     SELECT COALESCE(jsonb_agg(
         CASE WHEN v_local THEN hit || jsonb_build_object('rerank_score', round(local_score::numeric, 6))
              ELSE hit END ORDER BY priority DESC, local_score DESC, pos
     ), '[]'::jsonb) INTO v_results FROM ranked;
-    RETURN v_results;
+    IF v_context OR coalesce((p_opts->>'mmr')::boolean,false) OR coalesce((p_opts->>'dedup')::boolean,false) THEN
+        RETURN mind.diversify(v_results,p_limit,coalesce((p_opts->>'mmr')::boolean,v_context),coalesce((p_opts->>'lambda')::float,0.7));
+    END IF;
+    RETURN (SELECT coalesce(jsonb_agg(h ORDER BY i),'[]') FROM jsonb_array_elements(v_results) WITH ORDINALITY x(h,i) WHERE i<=p_limit);
 END;
 $$;
 
@@ -259,6 +262,7 @@ BEGIN
           AND (mind.current_owner() IS NULL OR m.owner_id IS NULL OR m.owner_id = mind.current_owner())
           AND m.deleted_at IS NULL
           AND (NOT v_context OR mind.eligible(m.id))
+          AND ((NOT v_context AND NOT p_opts ? 'project_id') OR m.metadata->>'project_id' IS NOT DISTINCT FROM p_opts->>'project_id')
           AND m.valid_from <= now()
           AND (v_include_superseded OR (m.status = 'active' AND (m.valid_until IS NULL OR m.valid_until > now())))
           AND (v_types IS NULL OR m.type::text = ANY(v_types))
@@ -659,6 +663,7 @@ BEGIN
           AND (mind.current_owner() IS NULL OR s.owner_id IS NULL OR s.owner_id = mind.current_owner())
           AND s.deleted_at IS NULL
           AND (NOT v_context OR mind.source_eligible(s))
+          AND ((NOT v_context AND NOT p_opts ? 'project_id') OR s.metadata->>'project_id' IS NOT DISTINCT FROM p_opts->>'project_id')
           AND (v_source_kind IS NULL OR s.source_kind = v_source_kind)
           AND NOT (s.uri ^@ ANY(v_excluded_prefixes))
           AND mind.can_access_uri(s.uri)

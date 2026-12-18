@@ -6,6 +6,7 @@ switch (command) {
   case "http": await import("./http.js"); break;
   case "worker": await import("./worker.js"); break;
   case "ingest": await (await import("./ingest.js")).ingest(); break;
+  case "context": await (await import("./operations.js")).cli(command); break;
   case "search": await import("./search.js"); break;
   default: throw new Error("Expected setup, mcp, http, worker, ingest or search");
 }
